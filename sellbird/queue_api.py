@@ -31,6 +31,11 @@ before the caller has even read the reply.
 Listen address: ``SELLBIRD_QUEUE_API_HOST`` (default ``::``, all
 interfaces, for a private network) and ``PORT`` (default 8080). Never put
 this on a public address: the token is the only lock.
+
+Hosted Gmail sign-in (``sellbird.hosted_signin``) starts beside it on
+``SELLBIRD_SIGNIN_PORT`` (default 8081) when GMAIL_CLIENT_ID,
+GMAIL_CLIENT_SECRET, SELLBIRD_SIGNIN_URL and SELLBIRD_SIGNIN_ADDRESS are all
+set. Only that port belongs on a public address.
 """
 
 from __future__ import annotations
@@ -390,8 +395,18 @@ async def serve() -> None:
     server = uvicorn.Server(uvicorn.Config(
         app, host=os.environ.get("SELLBIRD_QUEUE_API_HOST", "::"),
         port=int(os.environ.get("PORT", "8080")), log_level="warning"))
+    servers = [server.serve()]
+    from sellbird import hosted_signin
+    signin = hosted_signin.settings_from_env(os.environ)
+    if signin is not None:
+        servers.append(uvicorn.Server(uvicorn.Config(
+            hosted_signin.build_app(signin),
+            host=os.environ.get("SELLBIRD_QUEUE_API_HOST", "::"),
+            port=int(os.environ.get("SELLBIRD_SIGNIN_PORT", "8081")),
+            log_level="warning")).serve())
+        logger.info("Queue API: hosted Gmail sign-in is on")
     try:
-        await server.serve()
+        await asyncio.gather(*servers)
     finally:
         stop.set()
         await loop_task
