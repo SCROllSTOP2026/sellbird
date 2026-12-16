@@ -45,6 +45,7 @@ import asyncio
 import hmac
 import logging
 import os
+import re
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
@@ -432,8 +433,27 @@ async def serve() -> None:
         raise SystemExit(1)
 
 
+_ADDRESS = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+
+
+class RedactAddresses(logging.Filter):
+    """Mask email addresses in every log line. A caller that runs Sellbird as
+    a hosted sender keys its logs by its own refs, and Sellbird's own lines
+    (``sent step 1 to ...``) would otherwise put recipients in the host's
+    log store."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        message = record.getMessage()
+        masked = _ADDRESS.sub("<address>", message)
+        if masked != message:
+            record.msg, record.args = masked, ()
+        return True
+
+
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
+    for handler in logging.getLogger().handlers:
+        handler.addFilter(RedactAddresses())
     asyncio.run(serve())
 
 

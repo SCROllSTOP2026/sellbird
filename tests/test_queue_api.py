@@ -139,3 +139,11 @@ async def test_unknown_mailbox_is_still_refused(state):
     with pytest.raises(queue_api.QueueRefused):
         await _queue(state, ref="lead_other", mailbox="other@example.com",
                      main_mailbox="sender@example.com")
+
+
+def test_log_lines_never_carry_addresses():
+    import logging
+    record = logging.LogRecord("sellbird.sender", logging.INFO, __file__, 1,
+                               "Sender: sent step %s to %s via gmail.", (1, "pat@example.com"), None)
+    assert queue_api.RedactAddresses().filter(record) is True
+    assert record.getMessage() == "Sender: sent step 1 to <address> via gmail."
