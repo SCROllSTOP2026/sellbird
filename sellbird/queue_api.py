@@ -128,6 +128,7 @@ async def queue_email(
     first_name: str = "",
     last_name: str = "",
     company: str = "",
+    main_mailbox: str = "",
 ) -> dict:
     """Queue one approved email. Returns {"id", "duplicate"}.
 
@@ -166,6 +167,9 @@ async def queue_email(
         await state.set_setting(REF_KEY + ref, prospect_id)
 
     mailbox_id = ""
+    mailbox = (mailbox or "").strip().lower()
+    if mailbox and mailbox == (main_mailbox or "").strip().lower():
+        mailbox = ""  # the main inbox has no row in the mailbox store
     if mailbox:
         from sellbird.mailboxes import MailboxStore
         row = await MailboxStore(db_path=state.db_path).get_mailbox_by_address(mailbox)
@@ -340,8 +344,12 @@ def build_app(state: StateManager, token: str, engine: Engine | None = None):
 
     @app.post("/v1/queue")
     async def queue(body: QueueBody):
+        main = ""
+        if engine is not None and body.mailbox:
+            views = await mailbox_views(await engine.inboxes())
+            main = next((v["address"] for v in views if v["main"]), "")
         try:
-            return await queue_email(state, **body.model_dump())
+            return await queue_email(state, **body.model_dump(), main_mailbox=main)
         except QueueRefused as e:
             raise HTTPException(status_code=422, detail=str(e)) from None
 

@@ -125,3 +125,17 @@ async def test_api_queue_and_cancel(state):
 def test_a_short_token_refuses_to_start():
     with pytest.raises(RuntimeError):
         queue_api.build_app(None, "short")
+
+
+@pytest.mark.asyncio
+async def test_main_inbox_address_queues_without_a_mailbox_row(state):
+    result = await _queue(state, ref="lead_main", mailbox="Sender@Example.com",
+                          main_mailbox="sender@example.com")
+    assert result["duplicate"] is False
+
+
+@pytest.mark.asyncio
+async def test_unknown_mailbox_is_still_refused(state):
+    with pytest.raises(queue_api.QueueRefused):
+        await _queue(state, ref="lead_other", mailbox="other@example.com",
+                     main_mailbox="sender@example.com")
