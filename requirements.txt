@@ -10,6 +10,7 @@ dnspython>=2.4.2,<3
 aiosmtplib>=5.1.3,<6
 aiosqlite>=0.19,<1
 keyring>=25,<26
+cryptography>=42,<47
 pystray>=0.19.5,<0.20; sys_platform == "darwin" or sys_platform == "win32"
 Pillow>=10,<12; sys_platform == "darwin" or sys_platform == "win32"
 pydantic>=2.5,<3
