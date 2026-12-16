@@ -12,7 +12,8 @@ It serves four calls, each needing ``Authorization: Bearer <token>``:
     POST /v1/queue     one email for one recipient (one step of a sequence)
     POST /v1/cancel    cancel everything still queued for a caller ref
     GET  /v1/replies   inbound mail read since a cursor
-    GET  /v1/mailboxes each inbox: address, today's sends, cap, pause
+    GET  /v1/mailboxes each inbox: address, today's sends, cap, pause, warm-up start
+    POST /v1/mailboxes/connect-link  a single-use hosted Gmail sign-in link
 
 and runs a loop that reads every inbox, then sends what's due through the
 normal Sender. Nothing here writes or classifies email, and nothing calls a
@@ -50,7 +51,7 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 
 import aiosqlite
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from sellbird.models.prospect import Prospect
 from sellbird.state import StateManager
@@ -258,13 +259,29 @@ class MailboxView:
     sent_today: int
     cap: int
     paused_reason: str
+    warmup_started: str = ""
 
 
-async def mailbox_views(inboxes) -> list[dict]:
+async def mailbox_views(inboxes, warmup: dict[str, str] | None = None) -> list[dict]:
+    warmup = warmup or {}
     return [asdict(MailboxView(
         address=i.address, main=i.main, connected=i.connected, sent_today=i.sent_today,
         cap=i.cap, paused_reason=i.paused_reason,
+        warmup_started=warmup.get(i.address.lower(), ""),
     )) for i in inboxes.inboxes.values()]
+
+
+async def warmup_starts(state: StateManager) -> dict[str, str]:
+    """Each extra inbox's warm-up start day (YYYY-MM-DD), by address."""
+    async with aiosqlite.connect(state.db_path) as db, db.execute(
+        "SELECT address, warmup_started_at FROM mailboxes WHERE state != 'retired'"
+    ) as rows:
+        return {str(a).lower(): str(w or "")[:10] for a, w in await rows.fetchall()}
+
+
+class ConnectLinkBody(BaseModel):
+    address: str = Field(default="", max_length=254)
+    warmup_started: str = Field(default="", max_length=10)
 
 
 class Engine:
@@ -323,7 +340,8 @@ def _authorised(header: str, token: str) -> bool:
     return scheme.lower() == "bearer" and hmac.compare_digest(given.strip(), token)
 
 
-def build_app(state: StateManager, token: str, engine: Engine | None = None):
+def build_app(state: StateManager, token: str, engine: Engine | None = None, *,
+              signin=None, links=None):
     from fastapi import FastAPI, HTTPException, Request
 
     if len(token or "") < MIN_TOKEN_LENGTH:
@@ -369,7 +387,28 @@ def build_app(state: StateManager, token: str, engine: Engine | None = None):
     async def mailboxes():
         if engine is None:
             return {"mailboxes": []}
-        return {"mailboxes": await mailbox_views(await engine.inboxes())}
+        return {"mailboxes": await mailbox_views(await engine.inboxes(),
+                                                  await warmup_starts(state))}
+
+    @app.post("/v1/mailboxes/connect-link")
+    async def connect_link(body: ConnectLinkBody):
+        from sellbird.mailboxes import ConnectRefused, check_warmup_start
+        if signin is None or links is None:
+            raise HTTPException(status_code=503, detail="Hosted sign-in is off.")
+        address = body.address.strip().lower()
+        if address and not signin.allows(address):
+            raise HTTPException(status_code=422, detail=(
+                "That address isn't the main mailbox or on a sending domain "
+                "Sellbird may connect."))
+        try:
+            warmup = check_warmup_start(body.warmup_started)
+        except ConnectRefused as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+        link = links.issue(address, warmup)
+        if link is None:
+            raise HTTPException(status_code=429, detail="Too many open sign-in links.")
+        from sellbird.hosted_signin import LINK_TTL_SECONDS
+        return {"url": signin.link_url(link), "expires_in": LINK_TTL_SECONDS}
 
     return app
 
@@ -387,6 +426,23 @@ async def _loop(engine: Engine, seconds: int, stop: asyncio.Event) -> None:
 
 
 async def serve() -> None:
+    import dataclasses
+
+    from sellbird.secrets import backend_from_env
+    from sellbird.workspace_home import default_home, use_home
+
+    home = default_home()
+    backend = backend_from_env(os.environ, home.data_dir)
+    if backend is None:
+        await _serve()
+        return
+    # Extra inboxes' sign-ins go to the encrypted file on the data volume.
+    with use_home(dataclasses.replace(home, secret_backend=backend)):
+        logger.info("Queue API: encrypted secret store is on")
+        await _serve()
+
+
+async def _serve() -> None:
     import uvicorn
 
     from sellbird.config import load_config, load_env
@@ -398,7 +454,10 @@ async def serve() -> None:
     await state.init_db()
     await ensure_inbound_table(state)
     engine = Engine(state, config, env)
-    app = build_app(state, token, engine)
+    from sellbird import hosted_signin
+    signin = hosted_signin.settings_from_env(os.environ)
+    links = hosted_signin.ConnectLinks() if signin is not None else None
+    app = build_app(state, token, engine, signin=signin, links=links)
     seconds = max(60, int(os.environ.get("SELLBIRD_QUEUE_API_CYCLE_SECONDS", "300")))
     stop = asyncio.Event()
     loop_task = asyncio.create_task(_loop(engine, seconds, stop))
@@ -406,13 +465,19 @@ async def serve() -> None:
         app, host=os.environ.get("SELLBIRD_QUEUE_API_HOST", "::"),
         port=int(os.environ.get("PORT", "8080")), log_level="warning"))
     servers = [server]
-    from sellbird import hosted_signin
-    signin = hosted_signin.settings_from_env(os.environ)
-    if signin is not None:
+    if signin is not None and links is not None:
+        from sellbird.mailboxes import MailboxStore
+        from sellbird.secrets import SecretStore
+
+        async def connect_extra(address: str, token: dict, warmup: str) -> None:
+            store = MailboxStore(state.db_path)
+            await hosted_signin.save_extra_mailbox(store, SecretStore(), config, address,
+                                                   token, warmup)
+
         # The sign-in port is the one a public address points at, and public
         # routing arrives over IPv4, so it listens on 0.0.0.0 by default.
         servers.append(uvicorn.Server(uvicorn.Config(
-            hosted_signin.build_app(signin),
+            hosted_signin.build_app(signin, links, connect_extra=connect_extra),
             host=os.environ.get("SELLBIRD_SIGNIN_HOST", "0.0.0.0"),
             port=int(os.environ.get("SELLBIRD_SIGNIN_PORT", "8081")),
             log_level="warning")))

@@ -78,6 +78,85 @@ class MemorySecretBackend:
     __str__ = __repr__
 
 
+class EncryptedFileSecretBackend:
+    """Keyring-style backend for a hosted Sellbird with no keychain: one file on
+    a persistent volume, each value encrypted with a Fernet key that lives only
+    in the environment (SELLBIRD_SECRET_KEY). Without the key the file is
+    unreadable, so a copy of the volume alone reveals no sign-in."""
+
+    def __init__(self, path, key: str) -> None:
+        from pathlib import Path
+
+        from cryptography.fernet import Fernet
+
+        self._path = Path(path)
+        try:
+            self._fernet = Fernet(key.encode() if isinstance(key, str) else key)
+        except (ValueError, TypeError):
+            raise ValueError("SELLBIRD_SECRET_KEY must be a Fernet key "
+                             "(32 url-safe base64-encoded bytes)") from None
+        import threading
+        self._lock = threading.Lock()
+
+    def _read(self) -> dict[str, str]:
+        import json
+        try:
+            data = json.loads(self._path.read_text())
+        except FileNotFoundError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _write(self, data: dict[str, str]) -> None:
+        import json
+        self._path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self._path.with_suffix(".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, self._path)
+
+    def get_password(self, service: str, ref: str) -> str | None:
+        from cryptography.fernet import InvalidToken
+        with self._lock:
+            token = self._read().get(f"{service}:{ref}")
+        if not token:
+            return None
+        try:
+            return self._fernet.decrypt(token.encode()).decode()
+        except InvalidToken:
+            raise keyring.errors.KeyringError("stored secret could not be decrypted") from None
+
+    def set_password(self, service: str, ref: str, value: str) -> None:
+        with self._lock:
+            data = self._read()
+            data[f"{service}:{ref}"] = self._fernet.encrypt(value.encode()).decode()
+            self._write(data)
+
+    def delete_password(self, service: str, ref: str) -> None:
+        with self._lock:
+            data = self._read()
+            if data.pop(f"{service}:{ref}", None) is not None:
+                self._write(data)
+
+    def __repr__(self) -> str:
+        return "EncryptedFileSecretBackend()"
+
+    __str__ = __repr__
+
+
+SECRET_KEY_ENV = "SELLBIRD_SECRET_KEY"
+
+
+def backend_from_env(environ: Mapping[str, str], data_dir):
+    """The encrypted file backend when SELLBIRD_SECRET_KEY is set, else None."""
+    from pathlib import Path
+
+    key = (environ.get(SECRET_KEY_ENV) or "").strip()
+    if not key:
+        return None
+    return EncryptedFileSecretBackend(Path(data_dir) / "secrets.enc.json", key)
+
+
 class SecretStore:
     """The backend and env resolve per call, from the current home, unless
     passed explicitly (an explicit one always wins)."""
