@@ -33,7 +33,8 @@ interfaces, for a private network) and ``PORT`` (default 8080). Never put
 this on a public address: the token is the only lock.
 
 Hosted Gmail sign-in (``sellbird.hosted_signin``) starts beside it on
-``SELLBIRD_SIGNIN_PORT`` (default 8081) when GMAIL_CLIENT_ID,
+``SELLBIRD_SIGNIN_PORT`` (default 8081, on ``SELLBIRD_SIGNIN_HOST``,
+default 0.0.0.0) when GMAIL_CLIENT_ID,
 GMAIL_CLIENT_SECRET, SELLBIRD_SIGNIN_URL and SELLBIRD_SIGNIN_ADDRESS are all
 set. Only that port belongs on a public address.
 """
@@ -395,21 +396,32 @@ async def serve() -> None:
     server = uvicorn.Server(uvicorn.Config(
         app, host=os.environ.get("SELLBIRD_QUEUE_API_HOST", "::"),
         port=int(os.environ.get("PORT", "8080")), log_level="warning"))
-    servers = [server.serve()]
+    servers = [server]
     from sellbird import hosted_signin
     signin = hosted_signin.settings_from_env(os.environ)
     if signin is not None:
+        # The sign-in port is the one a public address points at, and public
+        # routing arrives over IPv4, so it listens on 0.0.0.0 by default.
         servers.append(uvicorn.Server(uvicorn.Config(
             hosted_signin.build_app(signin),
-            host=os.environ.get("SELLBIRD_QUEUE_API_HOST", "::"),
+            host=os.environ.get("SELLBIRD_SIGNIN_HOST", "0.0.0.0"),
             port=int(os.environ.get("SELLBIRD_SIGNIN_PORT", "8081")),
-            log_level="warning")).serve())
+            log_level="warning")))
         logger.info("Queue API: hosted Gmail sign-in is on")
     try:
-        await asyncio.gather(*servers)
+        tasks = [asyncio.create_task(s.serve()) for s in servers]
+        await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        # One server ending (shutdown, or a port that failed to bind) ends both.
+        for s in servers:
+            s.should_exit = True
+        await asyncio.gather(*tasks, return_exceptions=True)
     finally:
         stop.set()
         await loop_task
+    if not all(s.started for s in servers):
+        # A port that never bound (say, already in use) must not leave a
+        # process that looks alive and answers nothing.
+        raise SystemExit(1)
 
 
 def main() -> None:
