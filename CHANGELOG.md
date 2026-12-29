@@ -9,6 +9,16 @@ minor versions can still change behaviour.
 
 ### Added
 
+- **Queue API: answer an inbound email.** `POST /v1/reply` sends an answer a
+  person wrote, in the same thread and from the same inbox, and only to whoever
+  sent the email it answers. It can carry its own HTML and sender name (Gmail
+  inboxes; others send the plain text). `/v1/reply/status` and
+  `/v1/reply/cancel` follow it up. A newer email from that person cancels an
+  answer that hasn't left.
+
+- **Queue API: who an email is from.** `POST /v1/queue` takes `from_name`, the
+  name shown as the sender, for Gmail inboxes connected without one.
+
 - **Queue API: status, recall, hold and expiry.** `POST /v1/status` says what
   became of each queued email, `POST /v1/recall` takes back ones that haven't
   left, and `POST /v1/hold` stops all sending at once. An email queued with

@@ -100,6 +100,7 @@ def _save_token(data: dict):
 class GmailProvider(MailProvider):
     name = "gmail"
     carries_headers = True
+    carries_html = True
 
     def __init__(self, config, env, transport=None, *,
                  identity: MailIdentity | None = None,
@@ -242,15 +243,18 @@ class GmailProvider(MailProvider):
         thread_ref: str = "",
         in_reply_to: str = "",
         headers=(),
+        html: str = "",
+        from_name: str = "",
     ) -> SendResult:
         try:
-            sig = load_signature(self.config)
+            sig = None if html else load_signature(self.config)
         except SignatureError as e:
             return SendResult(ok=False, error=f"signature: {e}"[:300])
         msg = EmailMessage()
         me = self.identity
         msg["To"] = to_email
-        msg["From"] = formataddr((me.display_name, me.address)) if me.address else me.display_name
+        name = from_name or me.display_name
+        msg["From"] = formataddr((name, me.address)) if me.address else name
         msg["Subject"] = subject
         for name, value in headers:
             msg[name] = value
@@ -258,6 +262,8 @@ class GmailProvider(MailProvider):
             msg["In-Reply-To"] = in_reply_to
             msg["References"] = in_reply_to
         set_body(msg, body, sig)
+        if html:
+            msg.add_alternative(html, subtype="html")
 
         raw = base64.urlsafe_b64encode(msg.as_bytes()).decode()
         payload: dict = {"raw": raw}

@@ -23,7 +23,7 @@ from sellbird.config import (
     compliance_of, live_do_not_contact, operator_timezone, send_window_of,
 )
 from sellbird import extensions
-from sellbird.gate import autopilot_review, do_not_contact_match, pre_send_check
+from sellbird.gate import MANUAL_KIND, autopilot_review, do_not_contact_match, pre_send_check
 from sellbird.send_hooks import NO_HEADERS_HOLD, SendCheck, SendHookError, extra_headers, first_verdict
 from sellbird.send_window import in_window, next_send_time, recipient_country, recipient_zone
 from sellbird.integrations.instantly import InstantlyClient
@@ -123,6 +123,9 @@ class Sender:
         # zones): only cold email goes, inside its window; replies wait for
         # the operator's own hours, as they always have.
         self.cold_only = False
+        # What a caller wants sent with one email besides its text (``html``,
+        # ``from_name``): an async function of the outbox item, or None.
+        self.presentation = None
         # The last drain couldn't ask Precleared: quiet hours wake only for
         # cold email it has already cleared until a drain outside them has run.
         self.compliance_held = False
@@ -841,7 +844,8 @@ class Sender:
         # phrases): a draft that breaks them waits for an edit instead of
         # going out. Length and shape were checked when it was written, so an
         # edit you made on purpose isn't second-guessed here.
-        style = style_problems(item["subject"], item["body"],
+        style = [] if item["kind"] == MANUAL_KIND else style_problems(
+                               item["subject"], item["body"],
                                kind="reply" if item["kind"] == "reply" else "cold",
                                names=_names(prospect), shape=False)
         if style:
@@ -1178,6 +1182,8 @@ class Sender:
                                                     error=f"held: {NO_HEADERS_HOLD}")
                 continue
             extra = {"headers": headers} if headers else {}
+            if self.presentation is not None and getattr(provider, "carries_html", False):
+                extra.update(await self.presentation(item))
             try:
                 result = await provider.send_email(
                     item["to_email"], item["subject"], body,

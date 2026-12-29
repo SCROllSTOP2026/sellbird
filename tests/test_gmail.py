@@ -148,3 +148,43 @@ def test_a_huge_part_is_only_decoded_as_far_as_sellbird_reads():
     body = "Please unsubscribe me. ".encode("iso-8859-1") + b"x" * 5_000_000
     text = GmailProvider._extract_text(_part(body, "text/plain; charset=iso-8859-1"))
     assert text.startswith("Please unsubscribe me.") and len(text) <= 200_000
+
+
+@pytest.mark.asyncio
+async def test_html_and_sender_name_go_out_beside_the_plain_text():
+    import email
+    import json
+    from email import policy
+
+    import httpx
+
+    from sellbird.integrations.mail_provider import MailIdentity
+
+    seen = {}
+
+    def handler(request):
+        if request.method == "POST" and request.url.path.endswith("/messages/send"):
+            seen.update(json.loads(request.content))
+            return httpx.Response(200, json={"id": "g1", "threadId": "t1"})
+        if request.method == "POST":
+            return httpx.Response(200, json={"access_token": "a", "expires_in": 3600})
+        return httpx.Response(200, json={"payload": {"headers": []}})
+
+    class Tokens:
+        def load(self):
+            return {"refresh_token": "r"}
+
+    class Env:
+        gmail_client_id = gmail_client_secret = "x"
+
+    provider = GmailProvider(None, Env(), transport=httpx.MockTransport(handler),
+                             identity=MailIdentity("box@example.net", "Company"), tokens=Tokens())
+    result = await provider.send_email("pat@example.com", "Re: Hi", "Plain.", thread_ref="t1",
+                                       in_reply_to="<r1@example.com>", html="<p>Rich</p>",
+                                       from_name="Sam Example")
+    assert result.ok and seen["threadId"] == "t1"
+    msg = email.message_from_bytes(base64.urlsafe_b64decode(seen["raw"]), policy=policy.default)
+    assert msg["From"] == "Sam Example <box@example.net>"
+    assert msg["In-Reply-To"] == "<r1@example.com>"
+    assert msg.get_body(("plain",)).get_content().strip() == "Plain."
+    assert msg.get_body(("html",)).get_content().strip() == "<p>Rich</p>"

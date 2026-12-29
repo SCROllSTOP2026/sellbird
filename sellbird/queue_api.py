@@ -14,6 +14,9 @@ It serves these calls, each needing ``Authorization: Bearer <token>``:
     POST /v1/status    what became of each email: queued, sent (when, thread), failed
     POST /v1/recall    take back emails that haven't left; they may be queued again
     POST /v1/hold      stop all sending at once, or lift that stop
+    POST /v1/reply     answer one inbound email, in its thread, from its inbox
+    POST /v1/reply/status  what became of each answer
+    POST /v1/reply/cancel  take back one answer that hasn't left, for good
     GET  /v1/replies   inbound mail read since a cursor
     GET  /v1/mailboxes each inbox: address, today's sends, cap, pause, warm-up start
     POST /v1/mailboxes/connect-link  a single-use hosted Gmail sign-in link
@@ -37,6 +40,13 @@ step before it and leaves in the same thread from the same inbox.
 
 A reply from someone with queued email cancels it at once (stop-on-reply),
 before the caller has even read the reply.
+
+``/v1/reply`` is for an answer a person wrote. It can only go to whoever sent
+the inbound email it names, so it can't be used to write to anyone new. It may
+carry its own ``html`` (a designed signature, say) and ``from_name``. It isn't
+cold email: no footer is added and no cold cap or send window applies. The
+hold, the never-email list and stop-on-reply all do: if they write again
+before it leaves, it is cancelled, so the caller reads that first.
 
 Listen address: ``SELLBIRD_QUEUE_API_HOST`` (default ``::``, all
 interfaces, for a private network) and ``PORT`` (default 8080). Never put
@@ -62,6 +72,7 @@ from datetime import UTC, datetime
 import aiosqlite
 from pydantic import BaseModel, Field
 
+from sellbird.gate import MANUAL_KIND, pre_send_check
 from sellbird.models.prospect import Prospect
 from sellbird.state import StateManager
 
@@ -81,6 +92,8 @@ REQUEUEABLE = (RECALL_REASON, EXPIRED_REASON)
 HOLD_REASON = "held by the queue API caller"
 MAX_SUBJECT = 200
 MAX_BODY = 20_000
+MAX_HTML = 100_000
+REPLY_PREFIX = "queue_api_reply:"
 
 INBOUND_TABLE = """
 CREATE TABLE IF NOT EXISTS queue_api_inbound (
@@ -108,8 +121,29 @@ CREATE TABLE IF NOT EXISTS queue_api_expiry (
 """
 
 
+NAME_TABLE = """
+CREATE TABLE IF NOT EXISTS queue_api_from_name (
+    item_id TEXT PRIMARY KEY,
+    from_name TEXT NOT NULL
+)
+"""
+
+
+REPLY_TABLE = """
+CREATE TABLE IF NOT EXISTS queue_api_reply (
+    id TEXT PRIMARY KEY,
+    html TEXT NOT NULL DEFAULT '',
+    from_name TEXT NOT NULL DEFAULT ''
+)
+"""
+
+
 class QueueRefused(ValueError):
     """The request can't be queued. The message is safe to return."""
+
+
+class WroteAgain(QueueRefused):
+    """There is a newer email from them, which should be read first."""
 
 
 def _utcnow() -> datetime:
@@ -152,9 +186,13 @@ async def queue_email(
     last_name: str = "",
     company: str = "",
     expires_at: str = "",
+    from_name: str = "",
     main_mailbox: str = "",
 ) -> dict:
     """Queue one approved email. Returns {"id", "duplicate"}.
+
+    ``from_name`` is who it is shown as coming from (Gmail inboxes); left out,
+    it is the inbox's own name.
 
     The recipient must already be checked by the caller: the address is
     stored as verified. A second call for the same ref and step returns the
@@ -173,6 +211,9 @@ async def queue_email(
         raise QueueRefused("step must be a whole number from 1 to 20")
     send_at = _send_at(send_after)
     expires = _send_at(expires_at, "expires_at") if expires_at else ""
+    from_name = " ".join((from_name or "").split())
+    if len(from_name) > 100:
+        raise QueueRefused("from_name must be at most 100 characters")
 
     prospect_id = await state.get_setting(REF_KEY + ref)
     if prospect_id:
@@ -212,6 +253,7 @@ async def queue_email(
     duplicate = item_id is None
     async with aiosqlite.connect(state.db_path) as db:
         await db.execute(EXPIRY_TABLE)
+        await db.execute(NAME_TABLE)
         if duplicate:
             async with db.execute(
                 "SELECT id FROM outbox WHERE campaign_id = ? AND prospect_id = ? AND step = ?",
@@ -233,17 +275,178 @@ async def queue_email(
                 await db.execute(
                     "INSERT INTO queue_api_expiry (item_id, expires_at) VALUES (?, ?)",
                     (item_id, expires))
+            await db.execute("DELETE FROM queue_api_from_name WHERE item_id = ?", (item_id,))
+            if from_name:
+                await db.execute(
+                    "INSERT INTO queue_api_from_name (item_id, from_name) VALUES (?, ?)",
+                    (item_id, from_name))
         await db.commit()
     return {"id": item_id, "duplicate": duplicate}
 
 
+async def _prospect_for(state: StateManager, email: str) -> str:
+    found = await state.get_prospect_by_email(email)
+    if found is not None:
+        return found.id
+    return await state.add_prospect(
+        Prospect(email=email, email_status="verified", email_verified=True, source=SOURCE),
+        lead_source="import",
+    )
+
+
+# One answer at a time, so the same id sent twice at once queues one email.
+_reply_lock = asyncio.Lock()
+
+
+async def queue_reply(
+    state: StateManager,
+    *,
+    id: str,
+    mailbox: str,
+    provider_id: str,
+    to: str,
+    body: str,
+    html: str = "",
+    from_name: str = "",
+    expires_at: str = "",
+    main_mailbox: str = "",
+) -> dict:
+    """Queue one answer to an inbound email. Returns {"id", "duplicate"}.
+
+    The recipient, subject and thread come from the inbound email itself;
+    ``to`` must match its sender. A second call for the same id queues nothing.
+    """
+    ref = _clean_ref(id)
+    to = (to or "").strip().lower()
+    mailbox = (mailbox or "").strip().lower()
+    if not (body or "").strip() or len(body) > MAX_BODY:
+        raise QueueRefused(f"body must be 1 to {MAX_BODY} characters")
+    if len(html or "") > MAX_HTML:
+        raise QueueRefused(f"html must be at most {MAX_HTML} characters")
+    from_name = " ".join((from_name or "").split())
+    if len(from_name) > 100:
+        raise QueueRefused("from_name must be at most 100 characters")
+    expires = _send_at(expires_at, "expires_at") if expires_at else ""
+
+    await ensure_inbound_table(state)
+    async with aiosqlite.connect(state.db_path) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM queue_api_inbound WHERE lower(mailbox) = ? AND provider_id = ?",
+            (mailbox, provider_id),
+        ) as cursor:
+            inbound = await cursor.fetchone()
+    if inbound is None:
+        raise QueueRefused("the email being answered isn't here")
+    if inbound["is_bounce"] or inbound["from_email"] != to:
+        raise QueueRefused("an answer can only go to whoever sent the email")
+    async with aiosqlite.connect(state.db_path) as db, db.execute(
+        "SELECT 1 FROM queue_api_inbound WHERE lower(mailbox) = ? AND from_email = ?"
+        " AND is_bounce = 0 AND seq > ? LIMIT 1", (mailbox, to, inbound["seq"]),
+    ) as cursor:
+        if await cursor.fetchone():
+            raise WroteAgain("they have written again since")
+
+    mailbox_id = ""
+    if mailbox != (main_mailbox or "").strip().lower():
+        from sellbird.mailboxes import MailboxStore
+        row = await MailboxStore(db_path=state.db_path).get_mailbox_by_address(mailbox)
+        if row is None or row["state"] == "retired":
+            raise QueueRefused("mailbox is not a connected inbox")
+        mailbox_id = row["id"]
+
+    # One line, and no "Re: Re:": Gmail keeps the thread only for the same subject.
+    subject = " ".join((inbound["subject"] or "").split())
+    if not re.match(r"re\s*:", subject, re.IGNORECASE):
+        subject = f"Re: {subject}".strip()
+    gate = pre_send_check(to, subject, body, kind=MANUAL_KIND)
+    if not gate:
+        # Never the reasons themselves: one could quote the address.
+        raise QueueRefused("the answer didn't pass the pre-send checks")
+
+    async with _reply_lock:
+        existing = await _reply_item(state, ref)
+        if existing:
+            return {"id": existing["id"], "duplicate": True}
+        prospect_id = await _prospect_for(state, to)
+        async with aiosqlite.connect(state.db_path) as db:
+            await db.execute(REPLY_TABLE)
+            await db.execute(
+                "INSERT OR REPLACE INTO queue_api_reply (id, html, from_name) VALUES (?, ?, ?)",
+                (ref, html or "", from_name))
+            await db.commit()
+        item_id = await state.add_outbox_item(
+            prospect_id=prospect_id, to_email=to, subject=subject, body=body.strip(),
+            send_at=_utcnow().isoformat(), status="approved", campaign_id=REPLY_PREFIX + ref,
+            kind=MANUAL_KIND, approved_by="you", mailbox_id=mailbox_id,
+            thread_ref=inbound["thread_ref"], in_reply_to=inbound["message_id"],
+        )
+        if expires:
+            async with aiosqlite.connect(state.db_path) as db:
+                await db.execute(EXPIRY_TABLE)
+                await db.execute(
+                    "INSERT OR REPLACE INTO queue_api_expiry (item_id, expires_at) VALUES (?, ?)",
+                    (item_id, expires))
+                await db.commit()
+    return {"id": item_id, "duplicate": False}
+
+
+async def reply_presentation(state: StateManager, item: dict) -> dict:
+    """The html and sender name an email goes out with; {} when it has neither."""
+    campaign = item.get("campaign_id") or ""
+    if item.get("kind") == "sequence" and campaign.startswith(CAMPAIGN_PREFIX):
+        async with aiosqlite.connect(state.db_path) as db:
+            await db.execute(NAME_TABLE)
+            async with db.execute("SELECT from_name FROM queue_api_from_name WHERE item_id = ?",
+                                  (item["id"],)) as cursor:
+                row = await cursor.fetchone()
+        return {"from_name": row[0]} if row else {}
+    if item.get("kind") != MANUAL_KIND or not campaign.startswith(REPLY_PREFIX):
+        return {}
+    async with aiosqlite.connect(state.db_path) as db:
+        await db.execute(REPLY_TABLE)
+        async with db.execute("SELECT html, from_name FROM queue_api_reply WHERE id = ?",
+                              (campaign[len(REPLY_PREFIX):],)) as cursor:
+            row = await cursor.fetchone()
+    return {"html": row[0], "from_name": row[1]} if row else {}
+
+
+async def _reply_item(state: StateManager, ref: str) -> dict | None:
+    return await _outbox_row(state, REPLY_PREFIX + _clean_ref(ref), 1, MANUAL_KIND)
+
+
+async def reply_status(state: StateManager, ref: str) -> dict:
+    """What became of one answer: the same words as ``email_status``, plus
+    ``wrote_again`` when a newer email from them stopped it."""
+    row = await _reply_item(state, ref)
+    out = {**_describe(row), "id": ref}  # the caller's id, not the outbox row's
+    out["wrote_again"] = bool(row) and row["status"] == "cancelled" and row["error"] == REPLY_STOP_REASON
+    return out
+
+
+async def cancel_reply(state: StateManager, ref: str) -> dict:
+    """Take one answer back for good if it hasn't left. Returns its status."""
+    async with aiosqlite.connect(state.db_path) as db:
+        await db.execute(
+            "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ?"
+            " WHERE campaign_id = ? AND kind = ? AND status IN ('approved', 'pending_review')",
+            (CANCEL_REASON, _utcnow().isoformat(), REPLY_PREFIX + _clean_ref(ref), MANUAL_KIND),
+        )
+        await db.commit()
+    return await reply_status(state, ref)
+
+
 async def _item(state: StateManager, ref: str, step: int) -> dict | None:
+    return await _outbox_row(state, CAMPAIGN_PREFIX + _clean_ref(ref), int(step), "sequence")
+
+
+async def _outbox_row(state: StateManager, campaign_id: str, step: int, kind: str) -> dict | None:
     async with aiosqlite.connect(state.db_path) as db:
         db.row_factory = aiosqlite.Row
         async with db.execute(
             "SELECT id, status, error, sent_at, message_id, thread_ref FROM outbox"
-            " WHERE campaign_id = ? AND step = ? AND kind = 'sequence'",
-            (CAMPAIGN_PREFIX + _clean_ref(ref), int(step)),
+            " WHERE campaign_id = ? AND step = ? AND kind = ?",
+            (campaign_id, step, kind),
         ) as cursor:
             row = await cursor.fetchone()
     return dict(row) if row else None
@@ -257,10 +460,14 @@ async def email_status(state: StateManager, ref: str, step: int) -> dict:
     be queued again) or unknown (never queued here). ``uncertain`` marks a
     failure where the email may have gone out all the same: never resend it.
     """
+    out = _describe(await _item(state, ref, step))
+    return {"ref": ref, "step": step, **out}
+
+
+def _describe(row: dict | None) -> dict:
     from sellbird.state import MAYBE_SENT_PREFIX
-    out = {"ref": ref, "step": step, "status": "unknown", "id": "", "sent_at": "",
+    out = {"status": "unknown", "id": "", "sent_at": "",
            "message_id": "", "thread_ref": "", "uncertain": False}
-    row = await _item(state, ref, step)
     if row is None:
         return out
     error = row["error"] or ""
@@ -423,6 +630,7 @@ class Engine:
         self.config = config
         self.env = env
         self.sender = Sender(brain=None, state=state, config=config, env=env)
+        self.sender.presentation = lambda item: reply_presentation(state, item)
 
     async def inboxes(self):
         from sellbird.mailboxes import load_inboxes
@@ -460,6 +668,26 @@ class QueueBody(BaseModel):
     last_name: str = ""
     company: str = ""
     expires_at: str = ""
+    from_name: str = ""
+
+
+class ReplyBody(BaseModel):
+    id: str
+    mailbox: str
+    provider_id: str
+    to: str
+    body: str
+    html: str = ""
+    from_name: str = ""
+    expires_at: str = ""
+
+
+class ReplyIds(BaseModel):
+    ids: list[str] = Field(max_length=500)
+
+
+class ReplyId(BaseModel):
+    id: str
 
 
 class CancelBody(BaseModel):
@@ -505,14 +733,41 @@ def build_app(state: StateManager, token: str, engine: Engine | None = None, *,
     async def health():
         return {"ok": True}
 
+    async def main_address() -> str:
+        if engine is None:
+            return ""
+        views = await mailbox_views(await engine.inboxes())
+        return next((v["address"] for v in views if v["main"]), "")
+
     @app.post("/v1/queue")
     async def queue(body: QueueBody):
-        main = ""
-        if engine is not None and body.mailbox:
-            views = await mailbox_views(await engine.inboxes())
-            main = next((v["address"] for v in views if v["main"]), "")
+        main = await main_address() if body.mailbox else ""
         try:
             return await queue_email(state, **body.model_dump(), main_mailbox=main)
+        except QueueRefused as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+
+    @app.post("/v1/reply")
+    async def reply(body: ReplyBody):
+        try:
+            return await queue_reply(state, **body.model_dump(),
+                                     main_mailbox=await main_address())
+        except WroteAgain as e:
+            raise HTTPException(status_code=409, detail=str(e)) from None
+        except QueueRefused as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+
+    @app.post("/v1/reply/status")
+    async def replies_status(body: ReplyIds):
+        try:
+            return {"replies": [await reply_status(state, i) for i in body.ids]}
+        except QueueRefused as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+
+    @app.post("/v1/reply/cancel")
+    async def reply_cancel(body: ReplyId):
+        try:
+            return await cancel_reply(state, body.id)
         except QueueRefused as e:
             raise HTTPException(status_code=422, detail=str(e)) from None
 
