@@ -991,6 +991,10 @@ class Sender:
         for item in due:
             if sent >= budget:
                 break
+            if await self.state.get_setting(KILL_SWITCH_KEY):
+                # Paused since this cycle began: nothing more leaves.
+                logger.warning("Sender: sending was paused mid-cycle, stopping here.")
+                break
             if self.cold_only and item["kind"] != "sequence":
                 continue  # quiet hours: replies wait for the operator's hours
             provider, inbox = self.provider, None

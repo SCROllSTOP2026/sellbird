@@ -7,10 +7,13 @@ back. This module is that path. It is off unless you run it:
 
     SELLBIRD_QUEUE_API_TOKEN=<32+ random characters> python -m sellbird.queue_api
 
-It serves four calls, each needing ``Authorization: Bearer <token>``:
+It serves these calls, each needing ``Authorization: Bearer <token>``:
 
     POST /v1/queue     one email for one recipient (one step of a sequence)
-    POST /v1/cancel    cancel everything still queued for a caller ref
+    POST /v1/cancel    cancel everything still queued for a caller ref, for good
+    POST /v1/status    what became of each email: queued, sent (when, thread), failed
+    POST /v1/recall    take back emails that haven't left; they may be queued again
+    POST /v1/hold      stop all sending at once, or lift that stop
     GET  /v1/replies   inbound mail read since a cursor
     GET  /v1/mailboxes each inbox: address, today's sends, cap, pause, warm-up start
     POST /v1/mailboxes/connect-link  a single-use hosted Gmail sign-in link
@@ -22,6 +25,11 @@ model: the caller owns copy, approval and reply handling. Every email it
 queues is approved by the caller, so it goes out on the normal checks
 (suppression, stop-on-reply, the gate, windows, caps) without waiting in
 the Outbox.
+
+An email may carry ``expires_at``. One that hasn't left by then is taken back
+instead of sent, so a caller that stops running never leaves email behind
+that goes out late. A recalled or expired email can be queued again; a
+cancelled one can't.
 
 Each email carries the caller's own reference (``ref``), one per recipient.
 Steps for the same ref chain as one sequence: a follow-up waits for the
@@ -66,6 +74,11 @@ CAMPAIGN_PREFIX = "queue_api:"
 SOURCE = "queue_api"
 CANCEL_REASON = "cancelled by the queue API caller"
 REPLY_STOP_REASON = "stop_on_reply"
+RECALL_REASON = "recalled by the queue API caller"
+EXPIRED_REASON = "expired before it was sent"
+# Not sent and not refused: the caller may queue the same step again.
+REQUEUEABLE = (RECALL_REASON, EXPIRED_REASON)
+HOLD_REASON = "held by the queue API caller"
 MAX_SUBJECT = 200
 MAX_BODY = 20_000
 
@@ -87,6 +100,13 @@ CREATE TABLE IF NOT EXISTS queue_api_inbound (
 )
 """
 
+EXPIRY_TABLE = """
+CREATE TABLE IF NOT EXISTS queue_api_expiry (
+    item_id TEXT PRIMARY KEY,
+    expires_at TEXT NOT NULL
+)
+"""
+
 
 class QueueRefused(ValueError):
     """The request can't be queued. The message is safe to return."""
@@ -103,12 +123,12 @@ def _clean_ref(ref: str) -> str:
     return ref
 
 
-def _send_at(value: str) -> str:
+def _send_at(value: str, name: str = "send_after") -> str:
     """ISO time, stored as naive UTC like the rest of the outbox."""
     try:
         when = datetime.fromisoformat(value)
     except (AttributeError, ValueError):
-        raise QueueRefused("send_after must be an ISO 8601 time") from None
+        raise QueueRefused(f"{name} must be an ISO 8601 time") from None
     if when.tzinfo is not None:
         when = when.astimezone(UTC).replace(tzinfo=None)
     return when.isoformat()
@@ -131,13 +151,15 @@ async def queue_email(
     first_name: str = "",
     last_name: str = "",
     company: str = "",
+    expires_at: str = "",
     main_mailbox: str = "",
 ) -> dict:
     """Queue one approved email. Returns {"id", "duplicate"}.
 
     The recipient must already be checked by the caller: the address is
     stored as verified. A second call for the same ref and step returns the
-    first one's id and queues nothing.
+    first one's id and queues nothing, unless that one was recalled or
+    expired unsent: then it is queued afresh with what is given now.
     """
     ref = _clean_ref(ref)
     to = (to or "").strip().lower()
@@ -150,6 +172,7 @@ async def queue_email(
     if not isinstance(step, int) or step < 1 or step > 20:
         raise QueueRefused("step must be a whole number from 1 to 20")
     send_at = _send_at(send_after)
+    expires = _send_at(expires_at, "expires_at") if expires_at else ""
 
     prospect_id = await state.get_setting(REF_KEY + ref)
     if prospect_id:
@@ -186,14 +209,114 @@ async def queue_email(
         send_at=send_at, status="approved", campaign_id=campaign_id, step=step,
         kind="sequence", approved_by=SOURCE, mailbox_id=mailbox_id,
     )
-    if item_id is not None:
-        return {"id": item_id, "duplicate": False}
-    async with aiosqlite.connect(state.db_path) as db, db.execute(
-        "SELECT id FROM outbox WHERE campaign_id = ? AND prospect_id = ? AND step = ?",
-        (campaign_id, prospect_id, step),
-    ) as cursor:
-        row = await cursor.fetchone()
-    return {"id": row[0] if row else "", "duplicate": True}
+    duplicate = item_id is None
+    async with aiosqlite.connect(state.db_path) as db:
+        await db.execute(EXPIRY_TABLE)
+        if duplicate:
+            async with db.execute(
+                "SELECT id FROM outbox WHERE campaign_id = ? AND prospect_id = ? AND step = ?",
+                (campaign_id, prospect_id, step),
+            ) as cursor:
+                row = await cursor.fetchone()
+            item_id = row[0] if row else ""
+            again = await db.execute(
+                "UPDATE outbox SET status = 'approved', error = '', subject = ?, body = ?,"
+                " send_at = ?, mailbox_id = ?, updated_at = ?"
+                " WHERE id = ? AND status = 'cancelled' AND error IN (?, ?)",
+                (subject.strip(), body.strip(), send_at, mailbox_id, _utcnow().isoformat(),
+                 item_id, *REQUEUEABLE),
+            )
+            duplicate = again.rowcount == 0
+        if not duplicate:
+            await db.execute("DELETE FROM queue_api_expiry WHERE item_id = ?", (item_id,))
+            if expires:
+                await db.execute(
+                    "INSERT INTO queue_api_expiry (item_id, expires_at) VALUES (?, ?)",
+                    (item_id, expires))
+        await db.commit()
+    return {"id": item_id, "duplicate": duplicate}
+
+
+async def _item(state: StateManager, ref: str, step: int) -> dict | None:
+    async with aiosqlite.connect(state.db_path) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT id, status, error, sent_at, message_id, thread_ref FROM outbox"
+            " WHERE campaign_id = ? AND step = ? AND kind = 'sequence'",
+            (CAMPAIGN_PREFIX + _clean_ref(ref), int(step)),
+        ) as cursor:
+            row = await cursor.fetchone()
+    return dict(row) if row else None
+
+
+async def email_status(state: StateManager, ref: str, step: int) -> dict:
+    """What became of one queued email, without its address or content.
+
+    ``status`` is queued, sending, sent, held (Sellbird's own checks want a
+    person to look), failed, cancelled, returned (recalled or expired: it may
+    be queued again) or unknown (never queued here). ``uncertain`` marks a
+    failure where the email may have gone out all the same: never resend it.
+    """
+    from sellbird.state import MAYBE_SENT_PREFIX
+    out = {"ref": ref, "step": step, "status": "unknown", "id": "", "sent_at": "",
+           "message_id": "", "thread_ref": "", "uncertain": False}
+    row = await _item(state, ref, step)
+    if row is None:
+        return out
+    error = row["error"] or ""
+    status = {"approved": "queued", "pending_review": "held"}.get(row["status"], row["status"])
+    if status == "cancelled" and error in REQUEUEABLE:
+        status = "returned"
+    out.update(id=row["id"], status=status, message_id=row["message_id"] or "",
+               thread_ref=row["thread_ref"] or "",
+               uncertain=status == "failed" and error.startswith(MAYBE_SENT_PREFIX))
+    if status == "sent" and row["sent_at"]:
+        out["sent_at"] = f"{row['sent_at']}Z"  # stored as naive UTC
+    return out
+
+
+async def recall_email(state: StateManager, ref: str, step: int) -> dict:
+    """Take one email back if it hasn't left. Returns its status afterwards."""
+    async with aiosqlite.connect(state.db_path) as db:
+        await db.execute(
+            "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ?"
+            " WHERE campaign_id = ? AND step = ? AND kind = 'sequence'"
+            " AND status IN ('approved', 'pending_review')",
+            (RECALL_REASON, _utcnow().isoformat(), CAMPAIGN_PREFIX + _clean_ref(ref), int(step)),
+        )
+        await db.commit()
+    return await email_status(state, ref, step)
+
+
+async def expire_due(state: StateManager) -> int:
+    """Take back every email whose expires_at has passed. Returns how many."""
+    now = _utcnow().isoformat()
+    async with aiosqlite.connect(state.db_path) as db:
+        await db.execute(EXPIRY_TABLE)
+        cursor = await db.execute(
+            "UPDATE outbox SET status = 'cancelled', error = ?, updated_at = ?"
+            " WHERE status = 'approved' AND id IN"
+            " (SELECT item_id FROM queue_api_expiry WHERE expires_at <= ?)",
+            (EXPIRED_REASON, now, now),
+        )
+        await db.commit()
+        return cursor.rowcount
+
+
+async def set_hold(state: StateManager, held: bool) -> bool:
+    """Stop all sending, or lift that stop. Returns whether sending is stopped.
+
+    It uses Sellbird's own pause. Lifting it never lifts a pause someone else
+    set (the bounce guard, or a person)."""
+    from sellbird.agents.sender import KILL_SWITCH_KEY
+    current = await state.get_setting(KILL_SWITCH_KEY)
+    if held and not current:
+        current = HOLD_REASON
+        await state.set_setting(KILL_SWITCH_KEY, current)
+    elif not held and current == HOLD_REASON:
+        current = ""
+        await state.set_setting(KILL_SWITCH_KEY, current)
+    return bool(current)
 
 
 async def cancel_ref(state: StateManager, ref: str) -> int:
@@ -321,6 +444,7 @@ class Engine:
         if not await self.read_all():
             logger.error("Queue API: not sending this cycle, an inbox couldn't be read.")
             return
+        await expire_due(self.state)
         await self.sender.run()
 
 
@@ -335,10 +459,24 @@ class QueueBody(BaseModel):
     first_name: str = ""
     last_name: str = ""
     company: str = ""
+    expires_at: str = ""
 
 
 class CancelBody(BaseModel):
     ref: str
+
+
+class EmailRef(BaseModel):
+    ref: str = Field(min_length=1, max_length=120)
+    step: int = Field(ge=1, le=20)
+
+
+class EmailRefs(BaseModel):
+    emails: list[EmailRef] = Field(max_length=500)
+
+
+class HoldBody(BaseModel):
+    held: bool
 
 
 def _authorised(header: str, token: str) -> bool:
@@ -384,6 +522,24 @@ def build_app(state: StateManager, token: str, engine: Engine | None = None, *,
             return {"cancelled": await cancel_ref(state, body.ref)}
         except QueueRefused as e:
             raise HTTPException(status_code=422, detail=str(e)) from None
+
+    async def each(body: EmailRefs, action):
+        try:
+            return {"emails": [await action(state, e.ref, e.step) for e in body.emails]}
+        except QueueRefused as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+
+    @app.post("/v1/status")
+    async def status(body: EmailRefs):
+        return await each(body, email_status)
+
+    @app.post("/v1/recall")
+    async def recall(body: EmailRefs):
+        return await each(body, recall_email)
+
+    @app.post("/v1/hold")
+    async def hold(body: HoldBody):
+        return {"held": await set_hold(state, body.held)}
 
     @app.get("/v1/replies")
     async def replies(cursor: int = 0, limit: int = 200):

@@ -147,3 +147,101 @@ def test_log_lines_never_carry_addresses():
                                "Sender: sent step %s to %s via gmail.", (1, "pat@example.com"), None)
     assert queue_api.RedactAddresses().filter(record) is True
     assert record.getMessage() == "Sender: sent step 1 to <address> via gmail."
+
+
+def _soon(minutes=30):
+    return (datetime.now(UTC) + timedelta(minutes=minutes)).isoformat()
+
+
+@pytest.mark.asyncio
+async def test_status_reports_what_became_of_an_email(state):
+    assert (await queue_api.email_status(state, "lead_1", 1))["status"] == "unknown"
+    await _queue(state)
+    assert (await queue_api.email_status(state, "lead_1", 1))["status"] == "queued"
+    await make_sender(state, FakeProvider(), require_approval=True).run()
+    after = await queue_api.email_status(state, "lead_1", 1)
+    assert after["status"] == "sent" and after["thread_ref"] == "t1"
+    assert datetime.fromisoformat(after["sent_at"]).tzinfo is not None
+    assert "example.com" not in str(after)
+
+
+@pytest.mark.asyncio
+async def test_a_recalled_email_can_be_queued_again_but_a_cancelled_one_cannot(state):
+    first = await _queue(state)
+    assert (await queue_api.recall_email(state, "lead_1", 1))["status"] == "returned"
+    provider = FakeProvider()
+    await make_sender(state, provider, require_approval=True).run()
+    assert provider.sent == []
+    assert await _queue(state) == {"id": first["id"], "duplicate": False}
+    await queue_api.cancel_ref(state, "lead_1")
+    assert (await queue_api.email_status(state, "lead_1", 1))["status"] == "cancelled"
+    assert (await _queue(state))["duplicate"] is True
+    await make_sender(state, provider, require_approval=True).run()
+    assert provider.sent == []
+
+
+@pytest.mark.asyncio
+async def test_a_sent_email_cannot_be_recalled(state):
+    await _queue(state)
+    await make_sender(state, FakeProvider(), require_approval=True).run()
+    assert (await queue_api.recall_email(state, "lead_1", 1))["status"] == "sent"
+    assert (await _queue(state))["duplicate"] is True
+
+
+@pytest.mark.asyncio
+async def test_an_expired_email_is_returned_not_sent(state):
+    await _queue(state, ref="late", to="late@example.com", expires_at=_past(1))
+    await _queue(state, ref="fine", to="fine@example.com", expires_at=_soon())
+    assert await queue_api.expire_due(state) == 1
+    provider = FakeProvider()
+    await make_sender(state, provider, require_approval=True).run()
+    assert [s["to"] for s in provider.sent] == ["fine@example.com"]
+    assert (await queue_api.email_status(state, "late", 1))["status"] == "returned"
+    # Queued again without an expiry, the old one no longer counts.
+    assert (await _queue(state, ref="late", to="late@example.com"))["duplicate"] is False
+    assert await queue_api.expire_due(state) == 0
+
+
+@pytest.mark.asyncio
+async def test_hold_stops_sending_and_lifts_only_itself(state):
+    from sellbird.agents.sender import KILL_SWITCH_KEY
+    await _queue(state)
+    provider = FakeProvider()
+    assert await queue_api.set_hold(state, True) is True
+    await make_sender(state, provider, require_approval=True).run()
+    assert provider.sent == []
+    assert await queue_api.set_hold(state, False) is False
+    await state.set_setting(KILL_SWITCH_KEY, "bounce rate too high")
+    assert await queue_api.set_hold(state, True) is True
+    assert await queue_api.set_hold(state, False) is True
+    assert await state.get_setting(KILL_SWITCH_KEY) == "bounce rate too high"
+
+
+@pytest.mark.asyncio
+async def test_a_hold_mid_cycle_stops_the_rest(state):
+    for i in range(3):
+        await _queue(state, ref=f"lead_{i}", to=f"pat{i}@co{i}.example.com")
+
+    class HoldsAfterOne(FakeProvider):
+        async def send_email(self, *a, **kw):
+            result = await super().send_email(*a, **kw)
+            await queue_api.set_hold(state, True)
+            return result
+
+    provider = HoldsAfterOne()
+    await make_sender(state, provider, require_approval=True).run()
+    assert len(provider.sent) == 1
+
+
+@pytest.mark.asyncio
+async def test_status_recall_and_hold_over_http(state):
+    client = TestClient(queue_api.build_app(state, TOKEN))
+    head = {"Authorization": f"Bearer {TOKEN}"}
+    await _queue(state)
+    emails = {"emails": [{"ref": "lead_1", "step": 1}, {"ref": "lead_2", "step": 1}]}
+    assert client.post("/v1/status", json=emails).status_code == 401
+    got = client.post("/v1/status", json=emails, headers=head).json()["emails"]
+    assert [e["status"] for e in got] == ["queued", "unknown"]
+    got = client.post("/v1/recall", json=emails, headers=head).json()["emails"]
+    assert [e["status"] for e in got] == ["returned", "unknown"]
+    assert client.post("/v1/hold", json={"held": True}, headers=head).json() == {"held": True}
