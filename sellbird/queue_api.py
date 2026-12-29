@@ -391,7 +391,7 @@ async def reply_status(state: StateManager, ref: str) -> dict:
     """What became of one answer: the same words as ``email_status``, plus
     ``wrote_again`` when a newer email from them stopped it."""
     row = await _reply_item(state, ref)
-    out = {"id": ref, **_describe(row)}
+    out = {**_describe(row), "id": ref}  # the caller's id, not the outbox row's
     out["wrote_again"] = bool(row) and row["status"] == "cancelled" and row["error"] == REPLY_STOP_REASON
     return out
 

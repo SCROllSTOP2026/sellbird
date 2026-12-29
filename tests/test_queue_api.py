@@ -386,5 +386,5 @@ async def test_answers_over_http(state):
     assert client.post("/v1/reply", json=body, headers=auth).status_code == 422
     await _answer(state)
     got = client.post("/v1/reply/status", json={"ids": ["a1", "zz"]}, headers=auth).json()["replies"]
-    assert [r["status"] for r in got] == ["queued", "unknown"]
+    assert [(r["id"], r["status"]) for r in got] == [("a1", "queued"), ("zz", "unknown")]
     assert client.post("/v1/reply/cancel", json={"id": "a1"}, headers=auth).json()["status"] == "cancelled"
