@@ -300,6 +300,25 @@ async def test_an_answer_goes_out_in_the_same_thread_with_its_html(state):
 
 
 @pytest.mark.asyncio
+async def test_a_queued_email_goes_out_under_the_name_given(state):
+    await _queue(state, from_name="Sam\r\nExample")
+    await _queue(state, ref="lead_2", to="lee@example.com")
+    provider = HtmlProvider()
+    await _sender(state, provider).run()
+    # Without one, the inbox's own name is used. Cold email never gets html.
+    assert sorted((s["to"], s["from_name"], s["html"]) for s in provider.sent) == [
+        ("lee@example.com", "", ""), ("pat@example.com", "Sam Example", "")]
+
+
+@pytest.mark.asyncio
+async def test_a_queued_email_under_a_name_still_goes_from_other_inboxes(state):
+    await _queue(state, from_name="Sam Example")
+    provider = FakeProvider()
+    await _sender(state, provider).run()
+    assert [s["to"] for s in provider.sent] == ["pat@example.com"]
+
+
+@pytest.mark.asyncio
 async def test_an_inbox_without_html_sends_the_plain_text(state):
     await _inbound(state)
     await _answer(state, html="<p>Hello</p>")

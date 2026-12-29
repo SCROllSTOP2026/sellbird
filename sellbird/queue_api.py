@@ -121,6 +121,14 @@ CREATE TABLE IF NOT EXISTS queue_api_expiry (
 """
 
 
+NAME_TABLE = """
+CREATE TABLE IF NOT EXISTS queue_api_from_name (
+    item_id TEXT PRIMARY KEY,
+    from_name TEXT NOT NULL
+)
+"""
+
+
 REPLY_TABLE = """
 CREATE TABLE IF NOT EXISTS queue_api_reply (
     id TEXT PRIMARY KEY,
@@ -178,9 +186,13 @@ async def queue_email(
     last_name: str = "",
     company: str = "",
     expires_at: str = "",
+    from_name: str = "",
     main_mailbox: str = "",
 ) -> dict:
     """Queue one approved email. Returns {"id", "duplicate"}.
+
+    ``from_name`` is who it is shown as coming from (Gmail inboxes); left out,
+    it is the inbox's own name.
 
     The recipient must already be checked by the caller: the address is
     stored as verified. A second call for the same ref and step returns the
@@ -199,6 +211,9 @@ async def queue_email(
         raise QueueRefused("step must be a whole number from 1 to 20")
     send_at = _send_at(send_after)
     expires = _send_at(expires_at, "expires_at") if expires_at else ""
+    from_name = " ".join((from_name or "").split())
+    if len(from_name) > 100:
+        raise QueueRefused("from_name must be at most 100 characters")
 
     prospect_id = await state.get_setting(REF_KEY + ref)
     if prospect_id:
@@ -238,6 +253,7 @@ async def queue_email(
     duplicate = item_id is None
     async with aiosqlite.connect(state.db_path) as db:
         await db.execute(EXPIRY_TABLE)
+        await db.execute(NAME_TABLE)
         if duplicate:
             async with db.execute(
                 "SELECT id FROM outbox WHERE campaign_id = ? AND prospect_id = ? AND step = ?",
@@ -259,6 +275,11 @@ async def queue_email(
                 await db.execute(
                     "INSERT INTO queue_api_expiry (item_id, expires_at) VALUES (?, ?)",
                     (item_id, expires))
+            await db.execute("DELETE FROM queue_api_from_name WHERE item_id = ?", (item_id,))
+            if from_name:
+                await db.execute(
+                    "INSERT INTO queue_api_from_name (item_id, from_name) VALUES (?, ?)",
+                    (item_id, from_name))
         await db.commit()
     return {"id": item_id, "duplicate": duplicate}
 
@@ -371,8 +392,15 @@ async def queue_reply(
 
 
 async def reply_presentation(state: StateManager, item: dict) -> dict:
-    """The html and sender name an answer goes out with; {} for other email."""
+    """The html and sender name an email goes out with; {} when it has neither."""
     campaign = item.get("campaign_id") or ""
+    if item.get("kind") == "sequence" and campaign.startswith(CAMPAIGN_PREFIX):
+        async with aiosqlite.connect(state.db_path) as db:
+            await db.execute(NAME_TABLE)
+            async with db.execute("SELECT from_name FROM queue_api_from_name WHERE item_id = ?",
+                                  (item["id"],)) as cursor:
+                row = await cursor.fetchone()
+        return {"from_name": row[0]} if row else {}
     if item.get("kind") != MANUAL_KIND or not campaign.startswith(REPLY_PREFIX):
         return {}
     async with aiosqlite.connect(state.db_path) as db:
@@ -640,6 +668,7 @@ class QueueBody(BaseModel):
     last_name: str = ""
     company: str = ""
     expires_at: str = ""
+    from_name: str = ""
 
 
 class ReplyBody(BaseModel):

@@ -16,6 +16,9 @@ minor versions can still change behaviour.
   `/v1/reply/cancel` follow it up. A newer email from that person cancels an
   answer that hasn't left.
 
+- **Queue API: who an email is from.** `POST /v1/queue` takes `from_name`, the
+  name shown as the sender, for Gmail inboxes connected without one.
+
 - **Queue API: status, recall, hold and expiry.** `POST /v1/status` says what
   became of each queued email, `POST /v1/recall` takes back ones that haven't
   left, and `POST /v1/hold` stops all sending at once. An email queued with
