@@ -245,3 +245,146 @@ async def test_status_recall_and_hold_over_http(state):
     got = client.post("/v1/recall", json=emails, headers=head).json()["emails"]
     assert [e["status"] for e in got] == ["returned", "unknown"]
     assert client.post("/v1/hold", json={"held": True}, headers=head).json() == {"held": True}
+
+
+# ── Answers a person wrote (/v1/reply) ──
+
+class HtmlProvider(FakeProvider):
+    carries_html = True
+
+    async def send_email(self, to_email, subject, body, thread_ref="", in_reply_to="",
+                         html="", from_name=""):
+        result = await super().send_email(to_email, subject, body, thread_ref, in_reply_to)
+        self.sent[-1].update(html=html, from_name=from_name)
+        return result
+
+
+BOX = "box@example.net"
+
+
+async def _inbound(state, provider_id="r1", **kw):
+    message = InboundMessage(**{
+        "provider_id": provider_id, "from_email": "Pat@Example.com", "subject": "Re: A question",
+        "body": "Tell me more.", "message_id": f"<{provider_id}@example.com>",
+        "thread_ref": "t1", **kw})
+    await queue_api.store_inbound(state, BOX, [message])
+
+
+async def _answer(state, id="a1", **kw):
+    return await queue_api.queue_reply(state, **{
+        "id": id, "mailbox": BOX, "provider_id": "r1", "to": "pat@example.com",
+        "body": "Congratulations! Tuesday at 2pm \u2013 does that work?", "main_mailbox": BOX, **kw})
+
+
+def _sender(state, provider):
+    sender = make_sender(state, provider, require_approval=True)
+    sender.presentation = lambda item: queue_api.reply_presentation(state, item)
+    return sender
+
+
+@pytest.mark.asyncio
+async def test_an_answer_goes_out_in_the_same_thread_with_its_html(state):
+    await _inbound(state)
+    first = await _answer(state, html="<p>Hello</p>", from_name="Sam Example")
+    assert await _answer(state) == {"id": first["id"], "duplicate": True}
+    provider = HtmlProvider()
+    await _sender(state, provider).run()
+    [sent] = provider.sent
+    assert (sent["to"], sent["subject"]) == ("pat@example.com", "Re: A question")
+    assert (sent["thread_ref"], sent["in_reply_to"]) == ("t1", "<r1@example.com>")
+    assert (sent["html"], sent["from_name"]) == ("<p>Hello</p>", "Sam Example")
+    # As typed: no cold-email footer, and the writing rules for models don't hold it.
+    assert sent["body"] == "Congratulations! Tuesday at 2pm \u2013 does that work?"
+    status = await queue_api.reply_status(state, "a1")
+    assert status["status"] == "sent" and status["wrote_again"] is False
+
+
+@pytest.mark.asyncio
+async def test_an_inbox_without_html_sends_the_plain_text(state):
+    await _inbound(state)
+    await _answer(state, html="<p>Hello</p>")
+    provider = FakeProvider()
+    await _sender(state, provider).run()
+    assert len(provider.sent) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad", [
+    {"to": "someone.else@example.com"},
+    {"provider_id": "never-seen"},
+    {"mailbox": "other@example.net"},
+    {"body": " "},
+    {"html": "x" * (queue_api.MAX_HTML + 1)},
+])
+async def test_an_answer_only_goes_to_whoever_wrote(state, bad):
+    await _inbound(state)
+    with pytest.raises(queue_api.QueueRefused):
+        await _answer(state, **bad)
+    assert await state.get_outbox(status="approved") == []
+
+
+@pytest.mark.asyncio
+async def test_a_bounce_cannot_be_answered(state):
+    await _inbound(state, is_bounce=True)
+    with pytest.raises(queue_api.QueueRefused):
+        await _answer(state)
+
+
+@pytest.mark.asyncio
+async def test_a_newer_email_from_them_stops_the_answer(state):
+    await _inbound(state)
+    await _answer(state)
+    await _inbound(state, "r2", body="Please stop emailing me.")
+    provider = HtmlProvider()
+    await _sender(state, provider).run()
+    assert provider.sent == []
+    status = await queue_api.reply_status(state, "a1")
+    assert status["status"] == "cancelled" and status["wrote_again"] is True
+    with pytest.raises(queue_api.WroteAgain):
+        await _answer(state, id="a2")
+
+
+@pytest.mark.asyncio
+async def test_hold_suppression_expiry_and_cancel_stop_an_answer(state):
+    provider = HtmlProvider()
+    await _inbound(state)
+    await _answer(state)
+    await queue_api.set_hold(state, True)
+    await _sender(state, provider).run()
+    assert (await queue_api.reply_status(state, "a1"))["status"] == "queued"
+    await queue_api.set_hold(state, False)
+    assert (await queue_api.cancel_reply(state, "a1"))["status"] == "cancelled"
+
+    await _answer(state, id="a2", expires_at=_past())
+    await queue_api.expire_due(state)
+    assert (await queue_api.reply_status(state, "a2"))["status"] == "returned"
+
+    await _answer(state, id="a3")
+    await state.add_suppression("address", "pat@example.com", "opted_out")
+    await _sender(state, provider).run()
+    assert (await queue_api.reply_status(state, "a3"))["status"] == "cancelled"
+    assert provider.sent == []
+
+
+@pytest.mark.asyncio
+async def test_cancelling_a_lead_takes_back_its_answer(state):
+    await _queue(state, ref="lead_1")
+    await _inbound(state)
+    await _answer(state)
+    assert await queue_api.cancel_ref(state, "lead_1") == 1
+    assert (await queue_api.reply_status(state, "a1"))["status"] == "cancelled"
+
+
+@pytest.mark.asyncio
+async def test_answers_over_http(state):
+    client = TestClient(queue_api.build_app(state, TOKEN))
+    auth = {"Authorization": f"Bearer {TOKEN}"}
+    await _inbound(state)
+    body = {"id": "a1", "mailbox": BOX, "provider_id": "r1", "to": "pat@example.com", "body": "Hi."}
+    assert client.post("/v1/reply", json=body).status_code == 401
+    # Not a connected inbox: the main one is only known with an engine.
+    assert client.post("/v1/reply", json=body, headers=auth).status_code == 422
+    await _answer(state)
+    got = client.post("/v1/reply/status", json={"ids": ["a1", "zz"]}, headers=auth).json()["replies"]
+    assert [r["status"] for r in got] == ["queued", "unknown"]
+    assert client.post("/v1/reply/cancel", json={"id": "a1"}, headers=auth).json()["status"] == "cancelled"

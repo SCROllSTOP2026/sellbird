@@ -187,6 +187,9 @@ class MailProvider(ABC):
 
     # Whether send_email can add custom headers (List-Unsubscribe and such).
     carries_headers = False
+    # Whether send_email can take ``html`` (shown instead of the plain text) and
+    # ``from_name`` (instead of the inbox's own display name).
+    carries_html = False
 
     name: str = "base"
 

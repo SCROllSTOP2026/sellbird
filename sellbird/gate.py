@@ -30,6 +30,9 @@ BANNED_PHRASES = (
 MAX_SUBJECT_LEN = 90
 MAX_BODY_WORDS = 220        # hard ceiling; sequences aim far lower
 MAX_LINKS = 1
+# A reply a person typed and sent themselves. The writing rules, which are there
+# to catch a model, don't apply to it; every safety check does.
+MANUAL_KIND = "manual"
 
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}$")
 MERGE_TAG_RE = re.compile(r"\{\{\s*\w+\s*\}\}|\{\s*\w+\s*\}(?!\})")
@@ -183,6 +186,7 @@ def pre_send_check(
     do_not_contact: addresses and domains that must never be emailed at all.
     """
     reasons: list[str] = []
+    manual = kind == MANUAL_KIND
     subject = (subject or "").strip()
     body = (body or "").strip()
     to_email = (to_email or "").strip().lower()
@@ -211,10 +215,10 @@ def pre_send_check(
         reasons.append("empty subject")
     if not body:
         reasons.append("empty body")
-    if len(subject) > MAX_SUBJECT_LEN:
+    if len(subject) > MAX_SUBJECT_LEN and not manual:
         reasons.append(f"subject too long ({len(subject)} > {MAX_SUBJECT_LEN})")
     word_count = len(body.split())
-    if word_count > MAX_BODY_WORDS:
+    if word_count > MAX_BODY_WORDS and not manual:
         reasons.append(f"body too long ({word_count} words > {MAX_BODY_WORDS})")
 
     # Unrendered merge tags — the classic mass-mail embarrassment
@@ -224,7 +228,7 @@ def pre_send_check(
 
     # Banned phrases (spam triggers + AI tells)
     lowered = (subject + " " + body).lower()
-    hits = [p for p in BANNED_PHRASES if p in lowered]
+    hits = [] if manual else [p for p in BANNED_PHRASES if p in lowered]
     if hits:
         reasons.append(f"banned phrases: {hits[:3]}")
 
