@@ -44,11 +44,12 @@ def _google(signed_in_as=ADDRESS, refresh="refresh-example", token_status=200):
     return httpx.MockTransport(handler)
 
 
-def _client(state, transport=None, saved=None, env=ENV, connect_extra=None):
+def _client(state, transport=None, saved=None, env=ENV, connect_extra=None, consents=None):
     links = hosted_signin.ConnectLinks()
     app = hosted_signin.build_app(
         hosted_signin.settings_from_env(env), links, transport=transport,
-        save=(saved.append if saved is not None else None), connect_extra=connect_extra)
+        save=(saved.append if saved is not None else None), connect_extra=connect_extra,
+        consents=consents)
     client = TestClient(app)
     client.links = links
     return client
@@ -283,6 +284,76 @@ async def test_connect_link_endpoint(state):
     assert bad_day.status_code == 422
     off = TestClient(queue_api.build_app(state, TOKEN))
     assert off.post(path, json={}, headers=headers).status_code == 503
+
+
+# ── Direct consent links, one per named mailbox ──
+
+BULK = ["pat@send-one.example.net", "sam@send-one.example.net"]
+
+
+def _state_of(url):
+    return urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["state"][0]
+
+
+@pytest.mark.asyncio
+async def test_consent_links_endpoint(state):
+    settings = hosted_signin.settings_from_env(DOMAINS_ENV)
+    client = TestClient(queue_api.build_app(
+        state, TOKEN, signin=settings, links=hosted_signin.ConnectLinks(),
+        consents=hosted_signin.ConsentLinks()))
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    path = "/v1/mailboxes/consent-links"
+    assert client.post(path, json={"addresses": BULK}).status_code == 401
+    ok = client.post(path, json={"addresses": BULK}, headers=headers)
+    assert ok.status_code == 200
+    body = ok.json()
+    assert body["client_id"] == ENV["GMAIL_CLIENT_ID"]
+    assert [x["address"] for x in body["links"]] == BULK
+    for item in body["links"]:
+        assert item["url"].startswith("https://accounts.google.com/")
+        query = urllib.parse.parse_qs(urllib.parse.urlparse(item["url"]).query)
+        assert query["login_hint"] == [item["address"]]
+        assert query["prompt"] == ["consent"]
+        assert "client-secret-example" not in item["url"]
+    for bad in ([*BULK, "pat@example.com"], []):
+        assert client.post(path, json={"addresses": bad}, headers=headers).status_code == 422
+    off = TestClient(queue_api.build_app(state, TOKEN))
+    assert off.post(path, json={"addresses": BULK}, headers=headers).status_code == 503
+
+
+@pytest.mark.asyncio
+async def test_consent_link_connects_only_its_own_address_once(state):
+    calls: list = []
+
+    async def connect_extra(address, token, warmup):
+        calls.append((address, warmup))
+
+    settings = hosted_signin.settings_from_env(DOMAINS_ENV)
+    consents = hosted_signin.ConsentLinks()
+    client = _client(state, _google(signed_in_as=BULK[0]), env=DOMAINS_ENV,
+                     connect_extra=connect_extra, consents=consents)
+    links = consents.issue(settings, BULK, "2026-01-05")
+    mine, other = (_state_of(x["url"]) for x in links)
+    # signed in as pat, so sam's link connects nothing
+    assert client.get(hosted_signin.CALLBACK_PATH,
+                      params={"state": other, "code": "c"}).status_code == 400
+    assert calls == []
+    params = {"state": mine, "code": "c"}
+    assert client.get(hosted_signin.CALLBACK_PATH, params=params).status_code == 200
+    assert client.get(hosted_signin.CALLBACK_PATH, params=params).status_code == 400
+    assert calls == [(BULK[0], "2026-01-05")]
+
+
+def test_consent_links_expire_are_replaced_and_limited():
+    settings = hosted_signin.settings_from_env(DOMAINS_ENV)
+    expired = hosted_signin.ConsentLinks(ttl=-1)
+    assert expired.take(_state_of(expired.issue(settings, BULK)[0]["url"])) is None
+    links = hosted_signin.ConsentLinks(limit=2)
+    first = links.issue(settings, BULK)
+    second = links.issue(settings, BULK)
+    assert links.take(_state_of(first[0]["url"])) is None
+    assert links.take(_state_of(second[0]["url"])).address == BULK[0]
+    assert hosted_signin.ConsentLinks(limit=1).issue(settings, BULK) is None
 
 
 def test_encrypted_file_backend_round_trip(tmp_path):

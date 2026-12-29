@@ -101,7 +101,7 @@ class EncryptedFileSecretBackend:
     def _read(self) -> dict[str, str]:
         import json
         try:
-            data = json.loads(self._path.read_text())
+            data = json.loads(self._path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return {}
         return data if isinstance(data, dict) else {}

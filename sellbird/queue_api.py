@@ -14,6 +14,7 @@ It serves four calls, each needing ``Authorization: Bearer <token>``:
     GET  /v1/replies   inbound mail read since a cursor
     GET  /v1/mailboxes each inbox: address, today's sends, cap, pause, warm-up start
     POST /v1/mailboxes/connect-link  a single-use hosted Gmail sign-in link
+    POST /v1/mailboxes/consent-links  one Google consent link per named mailbox
 
 and runs a loop that reads every inbox, then sends what's due through the
 normal Sender. Nothing here writes or classifies email, and nothing calls a
@@ -284,6 +285,11 @@ class ConnectLinkBody(BaseModel):
     warmup_started: str = Field(default="", max_length=10)
 
 
+class ConsentLinksBody(BaseModel):
+    addresses: list[str] = Field(min_length=1, max_length=50)
+    warmup_started: str = Field(default="", max_length=10)
+
+
 class Engine:
     """One read-then-send cycle, the same order Sellbird's heartbeat keeps:
     replies are read and stop-on-reply has run before anything is sent."""
@@ -341,7 +347,7 @@ def _authorised(header: str, token: str) -> bool:
 
 
 def build_app(state: StateManager, token: str, engine: Engine | None = None, *,
-              signin=None, links=None):
+              signin=None, links=None, consents=None):
     from fastapi import FastAPI, HTTPException, Request
 
     if len(token or "") < MIN_TOKEN_LENGTH:
@@ -410,6 +416,25 @@ def build_app(state: StateManager, token: str, engine: Engine | None = None, *,
         from sellbird.hosted_signin import LINK_TTL_SECONDS
         return {"url": signin.link_url(link), "expires_in": LINK_TTL_SECONDS}
 
+    @app.post("/v1/mailboxes/consent-links")
+    async def consent_links(body: ConsentLinksBody):
+        from sellbird.hosted_signin import CONSENT_TTL_SECONDS
+        from sellbird.mailboxes import ConnectRefused, check_warmup_start
+        if signin is None or consents is None:
+            raise HTTPException(status_code=503, detail="Hosted sign-in is off.")
+        if not all(signin.allows(a) for a in body.addresses):
+            raise HTTPException(status_code=422, detail=(
+                "Every address must be on a sending domain Sellbird may connect."))
+        try:
+            warmup = check_warmup_start(body.warmup_started)
+        except ConnectRefused as e:
+            raise HTTPException(status_code=422, detail=str(e)) from None
+        issued = consents.issue(signin, body.addresses, warmup)
+        if issued is None:
+            raise HTTPException(status_code=429, detail="Too many open sign-in links.")
+        return {"client_id": signin.client_id, "links": issued,
+                "expires_in": CONSENT_TTL_SECONDS}
+
     return app
 
 
@@ -457,7 +482,8 @@ async def _serve() -> None:
     from sellbird import hosted_signin
     signin = hosted_signin.settings_from_env(os.environ)
     links = hosted_signin.ConnectLinks() if signin is not None else None
-    app = build_app(state, token, engine, signin=signin, links=links)
+    consents = hosted_signin.ConsentLinks() if signin is not None else None
+    app = build_app(state, token, engine, signin=signin, links=links, consents=consents)
     seconds = max(60, int(os.environ.get("SELLBIRD_QUEUE_API_CYCLE_SECONDS", "300")))
     stop = asyncio.Event()
     loop_task = asyncio.create_task(_loop(engine, seconds, stop))
@@ -477,7 +503,8 @@ async def _serve() -> None:
         # The sign-in port is the one a public address points at, and public
         # routing arrives over IPv4, so it listens on 0.0.0.0 by default.
         servers.append(uvicorn.Server(uvicorn.Config(
-            hosted_signin.build_app(signin, links, connect_extra=connect_extra),
+            hosted_signin.build_app(signin, links, connect_extra=connect_extra,
+                                    consents=consents),
             host=os.environ.get("SELLBIRD_SIGNIN_HOST", "0.0.0.0"),
             port=int(os.environ.get("SELLBIRD_SIGNIN_PORT", "8081")),
             log_level="warning")))
