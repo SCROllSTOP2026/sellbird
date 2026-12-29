@@ -9,6 +9,13 @@ minor versions can still change behaviour.
 
 ### Added
 
+- **Queue API: status, recall, hold and expiry.** `POST /v1/status` says what
+  became of each queued email, `POST /v1/recall` takes back ones that haven't
+  left, and `POST /v1/hold` stops all sending at once. An email queued with
+  `expires_at` is taken back rather than sent late. Recalled and expired email
+  can be queued again; cancelled email can't. A pause now also stops a sending
+  cycle that is already under way, not only the next one.
+
 - **Queue API: Google consent links in bulk.** `POST /v1/mailboxes/consent-links`
   returns one Google consent link per named address on an allowed sending domain,
   so a mailbox reseller can finish the sign-ins. Each works once, for 24 hours,
