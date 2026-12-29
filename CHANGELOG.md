@@ -9,6 +9,11 @@ minor versions can still change behaviour.
 
 ### Added
 
+- **Queue API: Google consent links in bulk.** `POST /v1/mailboxes/consent-links`
+  returns one Google consent link per named address on an allowed sending domain,
+  so a mailbox reseller can finish the sign-ins. Each works once, for 24 hours,
+  and only for its own address. A restart voids the open ones.
+
 - **OpenStreetMap finds restaurants and cafes.** The free source had no
   food-and-drink categories, so an ICP of restaurants or cafes stopped with
   "OpenStreetMap has no category". `restaurant`, `cafe` and `coffee` now map

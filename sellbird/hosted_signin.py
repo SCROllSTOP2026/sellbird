@@ -14,6 +14,11 @@ single-use link that the caller asks for over the private queue API
 (``POST /v1/mailboxes/connect-link``), valid for 15 minutes. A link may name
 the one address it is for.
 
+For the Zapmail mailboxes the caller can instead ask for direct Google consent
+links (``POST /v1/mailboxes/consent-links``), one per named address, which
+Zapmail completes on its own schedule. Each works once, for 24 hours, and only
+for the address it names.
+
 The main address's token goes to the same token file the CLI writes. Any
 other address becomes an extra inbox, its sign-in kept in the secret store
 (on a hosted box, the encrypted file backend), never in SQLite. Signing in
@@ -44,6 +49,9 @@ STATE_TTL_SECONDS = 600
 LINK_TTL_SECONDS = 900
 MAX_PENDING = 20
 MAX_LINKS = 100
+CONSENT_TTL_SECONDS = 24 * 3600
+MAX_CONSENTS = 200
+MAX_CONSENTS_PER_CALL = 50
 
 _DOMAIN = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
 
@@ -132,6 +140,60 @@ class ConnectLinks:
         return self._links.pop(token or "", None)
 
 
+class ConsentLinks:
+    """Google consent links handed out directly (not through the start page)
+    for a named address each. In memory like ConnectLinks: a restart voids
+    every open one."""
+
+    def __init__(self, ttl: int = CONSENT_TTL_SECONDS, limit: int = MAX_CONSENTS) -> None:
+        self._ttl = ttl
+        self._limit = limit
+        self._states: dict[str, ConnectLink] = {}
+
+    def _prune(self, now: float) -> None:
+        for key in [k for k, v in self._states.items() if v.expires < now]:
+            self._states.pop(key, None)
+
+    def issue(self, settings: SigninSettings, addresses: list[str],
+              warmup_started: str = "") -> list[dict] | None:
+        """One link per address, or None when too many are open. A new link
+        for an address voids its older one."""
+        now = time.time()
+        self._prune(now)
+        wanted = list(dict.fromkeys(a.strip().lower() for a in addresses))
+        for key in [k for k, v in self._states.items() if v.address in wanted]:
+            self._states.pop(key, None)
+        if len(self._states) + len(wanted) > self._limit:
+            return None
+        out = []
+        for address in wanted:
+            state = secrets.token_urlsafe(24)
+            self._states[state] = ConnectLink(address, (warmup_started or "").strip(),
+                                              now + self._ttl)
+            out.append({"address": address,
+                        "url": consent_url(settings, state, address, prompt="consent")})
+        return out
+
+    def take(self, state: str) -> ConnectLink | None:
+        self._prune(time.time())
+        return self._states.pop(state or "", None)
+
+
+def consent_url(settings: SigninSettings, state: str, hint: str, *, prompt: str) -> str:
+    params = {
+        "client_id": settings.client_id,
+        "redirect_uri": settings.redirect_uri,
+        "response_type": "code",
+        "scope": gmail.SCOPE,
+        "access_type": "offline",
+        "prompt": prompt,
+        "state": state,
+    }
+    if hint:
+        params["login_hint"] = hint
+    return gmail.AUTH_URL + "?" + urllib.parse.urlencode(params)
+
+
 ConnectExtra = Callable[[str, dict, str], Awaitable[None]]
 
 
@@ -144,7 +206,8 @@ def _page(title: str, text: str, status: int = 200):
 
 
 def build_app(settings: SigninSettings, links: ConnectLinks, *, transport=None, save=None,
-              connect_extra: ConnectExtra | None = None):
+              connect_extra: ConnectExtra | None = None,
+              consents: ConsentLinks | None = None):
     """A separate app with only the sign-in routes, served on its own port
     so a public address never reaches the queue API. `transport` and `save`
     are for tests; `connect_extra` records an inbox that isn't the main one
@@ -176,29 +239,19 @@ def build_app(settings: SigninSettings, links: ConnectLinks, *, transport=None, 
                          "Start again from the Connect mailbox button.", 403)
         state = secrets.token_urlsafe(24)
         pending[state] = (now + STATE_TTL_SECONDS, entry)
-        params = {
-            "client_id": settings.client_id,
-            "redirect_uri": settings.redirect_uri,
-            "response_type": "code",
-            "scope": gmail.SCOPE,
-            "access_type": "offline",
-            "prompt": "consent select_account",
-            "state": state,
-        }
         hint = entry.address or (settings.address if not settings.domains else "")
-        if hint:
-            params["login_hint"] = hint
-        return RedirectResponse(gmail.AUTH_URL + "?" + urllib.parse.urlencode(params),
-                                status_code=302)
+        return RedirectResponse(
+            consent_url(settings, state, hint, prompt="consent select_account"),
+            status_code=302)
 
     @app.get(CALLBACK_PATH)
     async def callback(state: str = "", code: str = "", error: str = ""):
         now = time.time()
         _prune(now)
         held = pending.pop(state, None) if state else None
-        if held is None:
+        entry = held[1] if held else (consents.take(state) if consents is not None else None)
+        if entry is None:
             return _page("Sign-in expired", "Start again from the Connect mailbox button.", 400)
-        entry = held[1]
         if error or not code:
             return _page("Not connected", "Google did not grant access.", 400)
         got = await asyncio.to_thread(_exchange, settings, code, transport)
