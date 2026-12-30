@@ -126,6 +126,10 @@ class Sender:
         # What a caller wants sent with one email besides its text (``html``,
         # ``from_name``): an async function of the outbox item, or None.
         self.presentation = None
+        # Which earlier email this one follows (``thread_ref``,
+        # ``in_reply_to``): an async function of the outbox item, or None to
+        # use what the item was queued with.
+        self.threading = None
         # The last drain couldn't ask Precleared: quiet hours wake only for
         # cold email it has already cleared until a drain outside them has run.
         self.compliance_held = False
@@ -1184,11 +1188,12 @@ class Sender:
             extra = {"headers": headers} if headers else {}
             if self.presentation is not None and getattr(provider, "carries_html", False):
                 extra.update(await self.presentation(item))
+            thread = await self.threading(item) if self.threading is not None else {}
             try:
                 result = await provider.send_email(
                     item["to_email"], item["subject"], body,
-                    thread_ref=item.get("thread_ref", ""),
-                    in_reply_to=item.get("in_reply_to", ""),
+                    thread_ref=thread.get("thread_ref") or item.get("thread_ref", ""),
+                    in_reply_to=thread.get("in_reply_to") or item.get("in_reply_to", ""),
                     **extra,
                 )
             except Exception as e:

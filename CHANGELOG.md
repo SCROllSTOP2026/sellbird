@@ -26,6 +26,18 @@ minor versions can still change behaviour.
   can be queued again; cancelled email can't. A pause now also stops a sending
   cycle that is already under way, not only the next one.
 
+- **Queue API: follow-ups leave in the same thread.** They were sent as new
+  emails, without the thread or the reply headers. A follow-up now joins the
+  thread of the last email its inbox sent that person. Queued on a different
+  inbox, it starts a new thread there. An email also no longer moves to
+  another inbox when its own can't be used: it waits for the one it was
+  queued on, since it is signed as that person.
+
+- **A revoked Gmail sign-in shows as not connected.** When Google says a
+  sign-in is no longer valid, that inbox counts as disconnected until it is
+  connected again. Its email waits instead of failing, and the other inboxes
+  carry on sending rather than all stopping because one can't be read.
+
 - **Queue API: Google consent links in bulk.** `POST /v1/mailboxes/consent-links`
   returns one Google consent link per named address on an allowed sending domain,
   so a mailbox reseller can finish the sign-ins. Each works once, for 24 hours,

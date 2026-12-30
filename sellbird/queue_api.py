@@ -36,7 +36,10 @@ cancelled one can't.
 
 Each email carries the caller's own reference (``ref``), one per recipient.
 Steps for the same ref chain as one sequence: a follow-up waits for the
-step before it and leaves in the same thread from the same inbox.
+step before it and leaves in the same thread, from the same inbox unless it
+names another. One queued on another inbox starts a new thread there, since
+nobody can reply into a conversation another mailbox had. An email never
+moves to an inbox its caller didn't choose: it waits for the one it is on.
 
 A reply from someone with queued email cancels it at once (stop-on-reply),
 before the caller has even read the reply.
@@ -73,6 +76,7 @@ import aiosqlite
 from pydantic import BaseModel, Field
 
 from sellbird.gate import MANUAL_KIND, pre_send_check
+from sellbird.mailboxes import QUEUE_API_CAMPAIGN
 from sellbird.models.prospect import Prospect
 from sellbird.state import StateManager
 
@@ -81,7 +85,7 @@ logger = logging.getLogger("sellbird.queue_api")
 TOKEN_ENV = "SELLBIRD_QUEUE_API_TOKEN"
 MIN_TOKEN_LENGTH = 32
 REF_KEY = "queue_api_ref:"
-CAMPAIGN_PREFIX = "queue_api:"
+CAMPAIGN_PREFIX = QUEUE_API_CAMPAIGN
 SOURCE = "queue_api"
 CANCEL_REASON = "cancelled by the queue API caller"
 REPLY_STOP_REASON = "stop_on_reply"
@@ -235,6 +239,7 @@ async def queue_email(
 
     mailbox_id = ""
     mailbox = (mailbox or "").strip().lower()
+    named = bool(mailbox)
     if mailbox and mailbox == (main_mailbox or "").strip().lower():
         mailbox = ""  # the main inbox has no row in the mailbox store
     if mailbox:
@@ -245,6 +250,10 @@ async def queue_email(
         mailbox_id = row["id"]
 
     campaign_id = CAMPAIGN_PREFIX + ref
+    if step > 1 and not named:
+        from sellbird.mailboxes import MailboxStore
+        mailbox_id = await MailboxStore(db_path=state.db_path).thread_mailbox(
+            campaign_id, prospect_id)
     item_id = await state.add_outbox_item(
         prospect_id=prospect_id, to_email=to, subject=subject.strip(), body=body.strip(),
         send_at=send_at, status="approved", campaign_id=campaign_id, step=step,
@@ -409,6 +418,27 @@ async def reply_presentation(state: StateManager, item: dict) -> dict:
                               (campaign[len(REPLY_PREFIX):],)) as cursor:
             row = await cursor.fetchone()
     return {"html": row[0], "from_name": row[1]} if row else {}
+
+
+async def follow_up_thread(state: StateManager, item: dict) -> dict:
+    """The thread a follow-up belongs in: that of the last email this inbox
+    sent them in the sequence. {} for a first email, or one from a new inbox."""
+    campaign = item.get("campaign_id") or ""
+    if item.get("kind") != "sequence" or not campaign.startswith(CAMPAIGN_PREFIX):
+        return {}
+    async with aiosqlite.connect(state.db_path) as db, db.execute(
+        "SELECT thread_ref, message_id FROM outbox WHERE campaign_id = ? AND prospect_id = ?"
+        " AND kind = 'sequence' AND status = 'sent' AND step < ?"
+        " AND COALESCE(mailbox_id, '') = ? ORDER BY step DESC LIMIT 1",
+        (campaign, item["prospect_id"], int(item.get("step") or 1),
+         item.get("mailbox_id") or ""),
+    ) as cursor:
+        row = await cursor.fetchone()
+    if not row:
+        return {}
+    # A provider that couldn't read the Message-ID back stores its own id.
+    message_id = row[1] or ""
+    return {"thread_ref": row[0] or "", "in_reply_to": message_id if "@" in message_id else ""}
 
 
 async def _reply_item(state: StateManager, ref: str) -> dict | None:
@@ -631,6 +661,7 @@ class Engine:
         self.env = env
         self.sender = Sender(brain=None, state=state, config=config, env=env)
         self.sender.presentation = lambda item: reply_presentation(state, item)
+        self.sender.threading = lambda item: follow_up_thread(state, item)
 
     async def inboxes(self):
         from sellbird.mailboxes import load_inboxes
