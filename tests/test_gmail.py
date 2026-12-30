@@ -2,6 +2,7 @@
 
 import base64
 
+import httpx
 import pytest
 
 from sellbird.integrations.gmail import GmailProvider
@@ -188,3 +189,58 @@ async def test_html_and_sender_name_go_out_beside_the_plain_text():
     assert msg["In-Reply-To"] == "<r1@example.com>"
     assert msg.get_body(("plain",)).get_content().strip() == "Plain."
     assert msg.get_body(("html",)).get_content().strip() == "<p>Rich</p>"
+
+
+def _refusing_provider(answer):
+    """A Gmail inbox whose token refresh gets ``answer``; the stored sign-in can be changed."""
+    stored = {"refresh_token": "old"}
+
+    class Tokens:
+        def load(self):
+            return dict(stored)
+
+    class Env:
+        gmail_client_id = gmail_client_secret = "x"
+
+    def handler(request):
+        if b"refresh_token=old" in request.content:
+            return answer
+        return httpx.Response(200, json={"access_token": "a", "expires_in": 3600})
+
+    return GmailProvider(None, Env(), transport=httpx.MockTransport(handler),
+                         tokens=Tokens()), stored
+
+
+@pytest.mark.asyncio
+async def test_a_revoked_sign_in_disconnects_the_inbox_until_a_new_one():
+    provider, stored = _refusing_provider(httpx.Response(400, json={"error": "invalid_grant"}))
+    assert provider.is_configured()
+    assert await provider._token() is None
+    assert not provider.is_configured()
+    stored["refresh_token"] = "new"
+    assert provider.is_configured()
+    assert await provider._token() == "a"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", [
+    httpx.Response(401, json={"error": "invalid_client"}),
+    httpx.Response(400, text="not json"),
+    httpx.Response(503),
+])
+async def test_other_refusals_leave_the_inbox_connected(answer):
+    provider, _ = _refusing_provider(answer)
+    assert await provider._token() is None
+    assert provider.is_configured()
+
+
+@pytest.mark.asyncio
+async def test_access_withdrawn_early_is_asked_about_again():
+    provider, _ = _refusing_provider(httpx.Response(400, json={"error": "invalid_grant"}))
+    provider._access_token, provider._access_expires = "a", 9e12
+    provider._transport = httpx.MockTransport(lambda r: httpx.Response(
+        *((400,) if "token" in r.url.path else (401,)), json={"error": "invalid_grant"}))
+    for _ in range(2):
+        with pytest.raises(RuntimeError):
+            await provider.get_replies()
+    assert not provider.is_configured()

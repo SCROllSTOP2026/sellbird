@@ -44,6 +44,8 @@ from sellbird.state import StateManager, _new_id, _norm
 logger = logging.getLogger("sellbird.mailboxes")
 
 MAIN = ""                       # the main mailbox's id
+# campaign_id prefix of email queued through the queue API, one per recipient.
+QUEUE_API_CAMPAIGN = "queue_api:"
 PROVIDERS = ("google", "microsoft", "smtp")
 BUILT_IN_CONNECTIONS = ("oauth", "smtp")
 STATES = ("active", "retired")
@@ -589,7 +591,13 @@ class Inboxes:
         """
         mailbox_id = item.get("mailbox_id") or MAIN
         campaign_id = item.get("campaign_id") or ""
-        if item.get("kind") == "sequence":
+        # The queue API's caller chose the inbox, and signed the email as the
+        # person it belongs to: it waits for that inbox, never moves.
+        pinned = campaign_id.startswith(QUEUE_API_CAMPAIGN) and (
+            mailbox_id != MAIN or MAIN in self.inboxes)
+        if pinned:
+            pass
+        elif item.get("kind") == "sequence":
             if int(item.get("step") or 1) <= 1 and not await self.store.thread_started(
                     campaign_id, item["prospect_id"]):
                 if mailbox_id not in {i.id for i in self.eligible(campaign_id)}:
@@ -607,7 +615,7 @@ class Inboxes:
         item["mailbox_id"] = mailbox_id
         inbox = self.get(mailbox_id)
         if inbox is None:
-            return Route("cancel", mailbox_id, "its inbox was removed")
+            return Route("hold" if pinned else "cancel", mailbox_id, "its inbox was removed")
         if not inbox.connected:
             return Route("hold", mailbox_id, f"{inbox.address or 'the main mailbox'} isn't connected")
         if inbox.paused_reason:

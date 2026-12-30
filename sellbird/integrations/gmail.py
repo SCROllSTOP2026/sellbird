@@ -72,6 +72,16 @@ def _entry_id(entry, page: int) -> str:
     return msg_id
 
 
+def _is_invalid_grant(resp: httpx.Response) -> bool:
+    """Whether Google refused this sign-in itself (revoked, expired), rather
+    than the request or the app's own client id and secret."""
+    try:
+        data = resp.json()
+    except ValueError:
+        return False
+    return isinstance(data, dict) and data.get("error") == "invalid_grant"
+
+
 TIMEOUT = httpx.Timeout(connect=10.0, read=30.0, write=30.0, pool=10.0)
 
 
@@ -117,6 +127,9 @@ class GmailProvider(MailProvider):
         self._read_cache: dict[str, InboundMessage | None] = {}
         self._label_cache: dict[str, frozenset] = {}
         self._token_problem = ""
+        # A sign-in Google has said is revoked or expired for good. Until
+        # another one is stored, this inbox counts as not connected.
+        self._refused_sign_in = ""
         # Where the last confirmed read ended (Gmail history id), when the
         # last full 7-day read was confirmed, and what the read in flight
         # reached (kept by confirm_read).
@@ -138,7 +151,10 @@ class GmailProvider(MailProvider):
         return httpx.AsyncClient(timeout=TIMEOUT, **extra)
 
     def is_configured(self) -> bool:
-        return bool(self.client_id and self.client_secret and self._load())
+        if not (self.client_id and self.client_secret):
+            return False
+        stored = self._load()
+        return bool(stored) and stored["refresh_token"] != self._refused_sign_in
 
     async def _token(self) -> str | None:
         """Valid access token, refreshing via the stored refresh token."""
@@ -171,6 +187,8 @@ class GmailProvider(MailProvider):
             self._token_problem = (f"Google rejected the saved Gmail sign-in ({resp.status_code}). "
                                    + fix)
             logger.error(f"Gmail token refresh rejected ({resp.status_code}). " + fix)
+            if _is_invalid_grant(resp):
+                self._refused_sign_in = stored["refresh_token"]
             return None
         if resp.status_code != 200:
             self._token_problem = unreachable.format(f" (HTTP {resp.status_code})")
@@ -219,6 +237,10 @@ class GmailProvider(MailProvider):
             raise RuntimeError("Gmail send outcome is unknown")
         if resp.status_code == 404 and not_found is not None:
             return not_found
+        if resp.status_code == 401:
+            # Access withdrawn before it ran out: the next call refreshes it,
+            # and hears from Google whether the sign-in itself is gone.
+            self._access_token = ""
         if resp.status_code >= 400:
             logger.error(f"Gmail API {resp.status_code} on {path}: {resp.text[:200]}")
             return None

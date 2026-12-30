@@ -407,3 +407,76 @@ async def test_answers_over_http(state):
     got = client.post("/v1/reply/status", json={"ids": ["a1", "zz"]}, headers=auth).json()["replies"]
     assert [(r["id"], r["status"]) for r in got] == [("a1", "queued"), ("zz", "unknown")]
     assert client.post("/v1/reply/cancel", json={"id": "a1"}, headers=auth).json()["status"] == "cancelled"
+
+
+# ── Which inbox and thread a follow-up uses ──
+
+@pytest_asyncio.fixture
+async def two_inboxes(state, monkeypatch):
+    """Two connected inboxes beside the main one, and the engine's sender."""
+    from sellbird import mailboxes
+    from tests.test_mailboxes import Box, add_inbox, sender_for
+
+    class ThreadBox(Box):
+        async def send_email(self, to_email, subject, body, thread_ref="", in_reply_to="", **_):
+            result = await super().send_email(to_email, subject, body, thread_ref, in_reply_to)
+            self.sent[-1]["thread_ref"] = thread_ref
+            return result
+
+    main = ThreadBox("main@example.com")
+    made = {main.address: main}
+    monkeypatch.setattr(mailboxes, "build_provider", lambda row, **_: made.setdefault(
+        row["address"], ThreadBox(row["address"])))
+    store = mailboxes.MailboxStore(db_path=state.db_path)
+    for address in ("one@example.net", "two@example.org"):
+        await add_inbox(store, address)
+        made[address] = ThreadBox(address)
+    sender = sender_for(state, main)
+    sender.threading = lambda item: queue_api.follow_up_thread(state, item)
+    return made, sender
+
+
+async def _sent_days_ago(state, item_id, days=4):
+    when = (datetime.now(UTC) - timedelta(days=days)).replace(tzinfo=None).isoformat()
+    await state.update_outbox_item(item_id, sent_at=when, send_at=when)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second,box,threaded", [
+    ({"mailbox": "one@example.net"}, "one@example.net", True),
+    ({}, "one@example.net", True),
+    ({"mailbox": "two@example.org"}, "two@example.org", False),
+    ({"mailbox": "main@example.com", "main_mailbox": "main@example.com"},
+     "main@example.com", False),
+])
+async def test_a_follow_up_threads_only_in_the_inbox_that_sent_the_last(
+        state, two_inboxes, second, box, threaded):
+    made, sender = two_inboxes
+    first = await _queue(state, mailbox="one@example.net")
+    await sender.run()
+    [opener] = made["one@example.net"].sent
+    assert not opener["thread_ref"] and not opener["in_reply_to"]
+    await _sent_days_ago(state, first["id"])
+    await _queue(state, step=2, **second)
+    await sender.run()
+    sent = made[box].sent[-1]
+    assert sum(len(b.sent) for b in made.values()) == 2
+    row = (await queue_api.email_status(state, "lead_1", 1))
+    if threaded:
+        assert sent["thread_ref"] == row["thread_ref"] != ""
+        assert sent["in_reply_to"] == row["message_id"] != ""
+    else:
+        assert not sent["thread_ref"] and not sent["in_reply_to"]
+
+
+@pytest.mark.asyncio
+async def test_a_queued_email_waits_for_its_inbox_and_never_moves(state, two_inboxes):
+    made, sender = two_inboxes
+    await _queue(state, mailbox="one@example.net")
+    made["one@example.net"].configured = False
+    await sender.run()
+    assert all(b.sent == [] for b in made.values())
+    assert (await queue_api.email_status(state, "lead_1", 1))["status"] == "queued"
+    made["one@example.net"].configured = True
+    await sender.run()
+    assert len(made["one@example.net"].sent) == 1
